@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -46,9 +47,12 @@ func (a *Adapter) Run(ctx context.Context, outputs engine.Outputs, step schema.S
 		return nil, fmt.Errorf("k6 run: %w\noutput: %s", err, out)
 	}
 
-	metrics, err := parseMetrics()
+	metrics, warnings, err := parseMetrics()
 	if err != nil {
 		return nil, fmt.Errorf("k6 parse metrics: %w", err)
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(a.out, "warning: k6 summary: %s\n", w)
 	}
 
 	return metrics, nil
@@ -83,7 +87,11 @@ func (a *Adapter) VersionInfo(ctx context.Context) map[string]string {
 // step.Args are passed as --vus, --duration, --iterations, etc.
 // Target outputs are forwarded to the k6 script as --env KEY=VALUE.
 func buildCmd(outputs engine.Outputs, step schema.SuiteStep) []string {
-	args := []string{"run", "--summary-export", "summary.json", "--new-machine-readable-summary"}
+	// The legacy --summary-export format (without --new-machine-readable-summary)
+	// holds every stat that --summary-trend-stats asks for, such as p(99) and
+	// count. The new machine-readable summary of k6 v2 has a fixed set of
+	// trend keys (avg, min, med, max, p90, p95) and drops the others.
+	args := []string{"run", "--summary-export", "summary.json"}
 
 	// Pass target outputs to k6 as environment variables (sorted for determinism).
 	keys := make([]string, 0, len(outputs))
@@ -111,11 +119,12 @@ func buildCmd(outputs engine.Outputs, step schema.SuiteStep) []string {
 }
 
 // parseMetrics reads summary.json from the current working directory and
-// extracts the metrics k6 wrote there.
-func parseMetrics() (engine.Metrics, error) {
+// extracts the metrics k6 wrote there. It also returns warnings about
+// submetrics that it skipped.
+func parseMetrics() (engine.Metrics, []string, error) {
 	data, err := os.ReadFile("summary.json")
 	if err != nil {
-		return nil, fmt.Errorf("read summary.json: %w", err)
+		return nil, nil, fmt.Errorf("read summary.json: %w", err)
 	}
 
 	m := engine.Metrics{
@@ -124,115 +133,224 @@ func parseMetrics() (engine.Metrics, error) {
 
 	var summary map[string]any
 	if err := json.Unmarshal(data, &summary); err != nil {
-		return nil, fmt.Errorf("unmarshal k6 summary.json: %w", err)
+		return nil, nil, fmt.Errorf("unmarshal k6 summary.json: %w", err)
 	}
 
-	structured := extractMetrics(summary)
+	structured, warnings := extractMetrics(summary)
 	m[engine.StructuredKey] = structured
 
-	return m, nil
+	return m, warnings, nil
 }
 
-// extractMetrics processes the k6 --new-machine-readable-summary JSON format.
-// Top-level keys: metadata, config, results.metrics (array of metric objects).
-func extractMetrics(summary map[string]any) engine.StructuredMetrics {
-	var sm engine.StructuredMetrics
-	sm.InfoLabels = make(map[string]string)
+// extractMetrics processes the legacy k6 --summary-export format: the
+// top-level key "metrics" maps each metric name to its values. A name can be a
+// submetric, such as "sql_req_duration{tier:light,op:read}"; k6 writes one
+// entry per submetric that a threshold of the script names. The submetric's
+// tags become labels of the metric family, here k6_sql_req_duration with
+// tier="light" and op="read".
+//
+// The format has no type field, so metricType infers it from the value keys.
+func extractMetrics(summary map[string]any) (engine.StructuredMetrics, []string) {
+	sm := engine.StructuredMetrics{InfoLabels: map[string]string{}}
+	var warnings []string
 
-	if metadata, ok := summary["metadata"].(map[string]any); ok {
-		if v, ok := metadata["k6_version"].(string); ok {
-			sm.InfoLabels["k6_version"] = v
-		}
-		if v, ok := metadata["generated_at"].(string); ok {
-			sm.InfoLabels["generated_at"] = v
-		}
-	}
-
-	if config, ok := summary["config"].(map[string]any); ok {
-		if v, ok := config["duration"].(float64); ok {
-			sm.InfoLabels["duration"] = fmt.Sprintf("%v", v)
-		}
-		if v, ok := config["execution"].(string); ok {
-			sm.InfoLabels["execution"] = v
-		}
-	}
-
-	results, ok := summary["results"].(map[string]any)
+	metricsRaw, ok := summary["metrics"].(map[string]any)
 	if !ok {
-		return sm
-	}
-	metricsRaw, ok := results["metrics"].([]any)
-	if !ok {
-		return sm
+		return sm, warnings
 	}
 
-	for _, raw := range metricsRaw {
-		metric, ok := raw.(map[string]any)
+	names := make([]string, 0, len(metricsRaw))
+	for name := range metricsRaw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		values, ok := metricsRaw[name].(map[string]any)
 		if !ok {
 			continue
 		}
-		name, _ := metric["name"].(string)
-		typ, _ := metric["type"].(string)
-		values, ok := metric["values"].(map[string]any)
-		if name == "" || typ == "" || !ok {
+		base, tags, err := parseMetricName(name)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("skipped %q: %v", name, err))
 			continue
 		}
+		typ := metricType(values)
 		labels := map[string]string{"type": typ}
-		cleanName := name
-		if strings.HasPrefix(name, "http_req_duration") {
-			labels["expected_response"] = "null"
-			if i := strings.IndexByte(name, '{'); i != -1 {
-				cleanName = name[:i]
-				inner := name[i+1 : len(name)-1] // e.g. "expected_response:true"
-				if after, ok := strings.CutPrefix(inner, "expected_response:"); ok {
-					if after == "true" || after == "false" {
-						labels["expected_response"] = after
-					}
-				}
+		for k, v := range tags {
+			labels[k] = v
+		}
+		if base == "http_req_duration" {
+			if _, ok := labels["expected_response"]; !ok {
+				// Existing dashboards select on this label, so the
+				// untagged metric keeps it.
+				labels["expected_response"] = "null"
 			}
 		}
-		processMetricValues(cleanName, typ, values, labels, &sm)
+		sm.Points = append(sm.Points, points(mapK6MetricName(base), typ, values, labels)...)
 	}
 
-	return sm
+	return sm, warnings
 }
 
-// processMetricValues emits MetricPoints for a single k6 metric.
-func processMetricValues(name, typ string, values map[string]any, baseLabels map[string]string, sm *engine.StructuredMetrics) {
-	family := mapK6MetricName(name)
+// tagNamePattern is what Prometheus and VictoriaMetrics accept as a label
+// name.
+var tagNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// reservedLabels are label names that the adapter, the engine or a target
+// provider sets on every point. A point label wins over a run label of the
+// same name in the collectors, so a submetric tag with one of these names
+// gets the prefix "tag_" instead of hiding the run label. Names that start
+// with "fixture_" or "__" are reserved as well. Labels from a scenario's
+// metadata.labels are not known here and are not protected.
+var reservedLabels = map[string]bool{
+	"type":       true,
+	"stat":       true,
+	"run_id":     true,
+	"scenario":   true,
+	"benchmark":  true,
+	"service":    true,
+	"iteration":  true,
+	"project_id": true,
+	"step":       true, // the engine sets it on every point (labelStepMetrics)
+}
+
+// parseMetricName splits a k6 metric name such as "name{k1:v1,k2:v2}" into the
+// base name and its tags. Each pair splits at its first ":", so a value can
+// hold ":" (for example a URL). A tag name that collides with a reserved
+// label gets the prefix "tag_"; a tag name that is not a valid label name is
+// an error, and the caller skips the submetric.
+func parseMetricName(name string) (string, map[string]string, error) {
+	open := strings.IndexByte(name, '{')
+	if open == -1 {
+		return name, nil, nil
+	}
+	if !strings.HasSuffix(name, "}") {
+		return "", nil, fmt.Errorf("no closing brace")
+	}
+	base := name[:open]
+	inner := name[open+1 : len(name)-1]
+	tags := map[string]string{}
+	if strings.TrimSpace(inner) == "" {
+		return base, tags, nil
+	}
+	for _, pair := range strings.Split(inner, ",") {
+		k, v, ok := strings.Cut(pair, ":")
+		if !ok {
+			return "", nil, fmt.Errorf("tag %q has no value", pair)
+		}
+		k, v = strings.TrimSpace(k), unquote(strings.TrimSpace(v))
+		if !tagNamePattern.MatchString(k) {
+			return "", nil, fmt.Errorf("tag name %q is not a valid label name", k)
+		}
+		if reservedLabels[k] || strings.HasPrefix(k, "fixture_") || strings.HasPrefix(k, "__") {
+			k = "tag_" + k
+		}
+		tags[k] = v
+	}
+	return base, tags, nil
+}
+
+// unquote removes one pair of matching double or single quotes. k6 accepts a
+// quoted tag value in a threshold, such as 'm{op:"read"}', and keeps the
+// quotes in the summary key.
+func unquote(v string) string {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// metricType infers the k6 metric type from the value keys of the legacy
+// summary format: a rate has passes and fails, a counter has exactly count and
+// rate, a gauge has value without passes, and everything else is a trend. A
+// trend never has the stat "rate", so a trend that reports only count is
+// still a trend.
+func metricType(values map[string]any) string {
+	_, hasPasses := values["passes"]
+	_, hasFails := values["fails"]
+	_, hasCount := values["count"]
+	_, hasRate := values["rate"]
+	_, hasValue := values["value"]
+	switch {
+	case hasPasses && hasFails:
+		return "rate"
+	case hasCount && hasRate:
+		return "counter"
+	case hasValue:
+		return "gauge"
+	default:
+		return "trend"
+	}
+}
+
+// points emits the MetricPoints of one metric. The stat names match those of
+// the earlier --new-machine-readable-summary parsing where both formats have
+// the stat: a percentile "p(95)" becomes "p95", and a rate reports "rate",
+// "matches" and "total".
+func points(family, typ string, values map[string]any, labels map[string]string) []engine.MetricPoint {
+	num := func(key string) (float64, bool) {
+		v, ok := values[key].(float64)
+		return v, ok
+	}
+	withStat := func(stat string, v float64) engine.MetricPoint {
+		l := make(map[string]string, len(labels)+1)
+		for k, val := range labels {
+			l[k] = val
+		}
+		l["stat"] = stat
+		return engine.MetricPoint{Family: family, Labels: l, Value: v}
+	}
 
 	switch typ {
 	case "counter":
-		if v, ok := values["count"].(float64); ok {
-			sm.Points = append(sm.Points, engine.MetricPoint{Family: family, Labels: baseLabels, Value: v})
+		if v, ok := num("count"); ok {
+			return []engine.MetricPoint{{Family: family, Labels: labels, Value: v}}
 		}
 	case "gauge":
-		if v, ok := values["value"].(float64); ok {
-			sm.Points = append(sm.Points, engine.MetricPoint{Family: family, Labels: baseLabels, Value: v})
+		if v, ok := num("value"); ok {
+			return []engine.MetricPoint{{Family: family, Labels: labels, Value: v}}
 		}
-	case "trend", "rate":
+	case "rate":
+		var pts []engine.MetricPoint
+		passes, okP := num("passes")
+		fails, okF := num("fails")
+		if v, ok := num("value"); ok {
+			pts = append(pts, withStat("rate", v))
+		}
+		if okP {
+			pts = append(pts, withStat("matches", passes))
+		}
+		if okP && okF {
+			pts = append(pts, withStat("total", passes+fails))
+		}
+		return pts
+	case "trend":
 		stats := make([]string, 0, len(values))
 		for k := range values {
 			stats = append(stats, k)
 		}
 		sort.Strings(stats)
+		var pts []engine.MetricPoint
 		for _, stat := range stats {
-			v := values[stat]
-			if v == nil {
-				continue
+			// Non-numeric entries, such as the "thresholds" map, are not stats.
+			if v, ok := num(stat); ok {
+				pts = append(pts, withStat(normalizeStat(stat), v))
 			}
-			val, ok := v.(float64)
-			if !ok {
-				continue
-			}
-			l := make(map[string]string, len(baseLabels)+1)
-			for k, v := range baseLabels {
-				l[k] = v
-			}
-			l["stat"] = stat
-			sm.Points = append(sm.Points, engine.MetricPoint{Family: family, Labels: l, Value: val})
 		}
+		return pts
 	}
+	return nil
+}
+
+// normalizeStat turns k6's percentile names "p(95)" and "p(99.9)" into "p95"
+// and "p99.9", the form that the go-tpc adapter and the earlier k6 parsing
+// use. Other stats keep their name.
+func normalizeStat(stat string) string {
+	if strings.HasPrefix(stat, "p(") && strings.HasSuffix(stat, ")") {
+		return "p" + stat[2:len(stat)-1]
+	}
+	return stat
 }
 
 // mapK6MetricName converts k6 metric names to Prometheus-style metric family names.
