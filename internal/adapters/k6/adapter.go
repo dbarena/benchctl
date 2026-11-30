@@ -91,7 +91,9 @@ func (a *Adapter) VersionInfo(ctx context.Context) map[string]string {
 // Target outputs go to the environment; see buildEnv.
 func buildCmd(step schema.SuiteStep) []string {
 	// --include-system-env-vars is the default of "k6 run"; setting it makes
-	// the contract with buildEnv explicit.
+	// the contract with buildEnv explicit. The flag also overrides
+	// K6_INCLUDE_SYSTEM_ENV_VARS=false, because without it the script would
+	// not get the outputs.
 	args := []string{"run", "--summary-export", "summary.json", "--new-machine-readable-summary", "--include-system-env-vars"}
 
 	for _, k := range slices.Sorted(maps.Keys(step.Args)) {
