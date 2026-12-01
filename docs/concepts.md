@@ -116,11 +116,24 @@ before committing to a run.
 
 ## k6 steps
 
-A `type: k6` step runs `k6 run` with the script in `command`. Each step argument becomes a k6 option, in sorted order: `vus: "10"` becomes `--vus 10`, and an empty value becomes a bare flag.
+A `type: k6` step runs `k6 run` with the script in `command`. Each step argument becomes a k6 option, in sorted order: `vus: "10"` becomes `--vus 10`, and an empty value becomes a bare flag. An argument with the prefix `env.` is the exception; see below.
 
 benchctl passes the target outputs to the k6 process as environment variables with the same names, so a script reads them from `__ENV`, for example `__ENV.host` or `__ENV.password`. A step with `using: db` gets the `docker-compose` outputs without the `service.db.` prefix, so the script reads `__ENV.host`. A step without `using` gets the full names, and a name with a dot needs the bracket form, for example `__ENV["service.db.host"]`. The outputs do not appear on the k6 command line, so the run log does not show them. benchctl always runs k6 with `--include-system-env-vars`, so `K6_INCLUDE_SYSTEM_ENV_VARS=false` has no effect and the script gets the full environment of benchctl.
 
 An output takes precedence over an environment variable of the same name that benchctl itself got. The outputs reach the k6 process itself, so an output named, for example, `PATH`, `HTTP_PROXY` or `K6_VUS` would also change how k6 runs. Do not give a target output a name that k6 or its child processes read, such as `K6_*`, `PATH` or `HTTP_PROXY`.
+
+An `env.` argument, such as `env.profile`, becomes an environment variable of the k6 process instead of a k6 option. The script reads the value of `env.NAME` from `__ENV.NAME`. Use `env.` arguments to pass scenario inputs to the script, also on a remote load driver, which does not get the environment of your shell:
+
+```yaml
+- name: load
+  type: k6
+  command: k6/density.js
+  args:
+    env.profile: "{{ inputs.profile }}"
+    env.settle_minutes: "{{ inputs.settle_minutes }}"
+```
+
+Like the target outputs, the values of `env.` arguments do not appear on the k6 command line. An `env.` argument takes precedence over a target output of the same name. Do not give an `env.` argument a name that k6 or its child processes read, such as `K6_*`, `PATH` or `HTTP_PROXY`. The adapter always sets `K6_DEPENDENCIES_MANIFEST`, so an `env.` argument cannot change it. Scenario validation rejects an `env.` argument with an empty name or a name that contains `=`.
 
 ## Run metadata
 

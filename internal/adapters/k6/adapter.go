@@ -61,9 +61,13 @@ func newWithRunner(r cmdRunner) *Adapter {
 
 // Run executes the k6 benchmark and returns parsed metrics.
 func (a *Adapter) Run(ctx context.Context, outputs engine.Outputs, step schema.SuiteStep) (engine.Metrics, error) {
-	// The manifest comes last, so that it takes precedence over a target
-	// output of the same name.
-	env := append(buildEnv(outputs), "K6_DEPENDENCIES_MANIFEST="+dependenciesManifest())
+	vars, err := stepEnv(step)
+	if err != nil {
+		return nil, fmt.Errorf("k6: %w", err)
+	}
+	// For a name that occurs twice, the last pair wins: an env. argument takes
+	// precedence over a target output, and the manifest over both.
+	env := slices.Concat(buildEnv(outputs), vars, []string{"K6_DEPENDENCIES_MANIFEST=" + dependenciesManifest()})
 	out, err := a.run(ctx, a.out, env, "k6", buildCmd(step)...)
 	if err != nil {
 		return nil, fmt.Errorf("k6 run: %w\noutput: %s", err, out)
@@ -110,7 +114,8 @@ func dependenciesManifest() string {
 // * a non-empty value gives "--key value"
 // * an empty value becomes a bare "--key"
 //
-// Target outputs go to the environment; see buildEnv.
+// The env. arguments and the target outputs go to the environment; see
+// stepEnv and buildEnv.
 func buildCmd(step schema.SuiteStep) []string {
 	// --include-system-env-vars is the default of "k6 run"; setting it makes
 	// the contract with buildEnv explicit. The flag also overrides
@@ -124,6 +129,9 @@ func buildCmd(step schema.SuiteStep) []string {
 	args := []string{"run", "--summary-export", "summary.json", "--include-system-env-vars"}
 
 	for _, k := range slices.Sorted(maps.Keys(step.Args)) {
+		if strings.HasPrefix(k, schema.K6EnvArgPrefix) {
+			continue
+		}
 		if v := step.Args[k]; v == "" {
 			args = append(args, "--"+k)
 		} else {
@@ -136,6 +144,26 @@ func buildCmd(step schema.SuiteStep) []string {
 	}
 
 	return args
+}
+
+// stepEnv returns the env. arguments of the step ("env.NAME") as NAME=VALUE
+// pairs, sorted by name. A scenario uses them to pass values such as its
+// inputs to the script, which reads them from __ENV.NAME. The values stay off
+// the command line, as the target outputs do. Scenario validation rejects an
+// invalid name before the run; stepEnv checks it again for callers that skip
+// validation.
+func stepEnv(step schema.SuiteStep) ([]string, error) {
+	var env []string
+	for _, k := range slices.Sorted(maps.Keys(step.Args)) {
+		name, ok, err := schema.K6EnvArgName(k)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			env = append(env, name+"="+step.Args[k])
+		}
+	}
+	return env, nil
 }
 
 // buildEnv returns the target outputs as KEY=VALUE pairs, sorted by key. A
