@@ -18,89 +18,41 @@ import (
 )
 
 func TestBuildCmd(t *testing.T) {
+	prefix := []string{"run", "--summary-export", "summary.json", "--new-machine-readable-summary", "--include-system-env-vars"}
 	tests := []struct {
 		name     string
-		outputs  engine.Outputs
 		step     schema.SuiteStep
-		wantArgs []string
+		wantTail []string
 	}{
 		{
-			name:    "no outputs, no extra args",
-			outputs: engine.Outputs{},
+			name:     "no step args",
+			step:     schema.SuiteStep{Command: "test.js", Args: map[string]string{}},
+			wantTail: []string{"test.js"},
+		},
+		{
+			name: "step args in sorted order before the script",
 			step: schema.SuiteStep{
 				Command: "test.js",
-				Args:    map[string]string{},
+				Args:    map[string]string{"vus": "10", "duration": "30s", "iterations": "5"},
 			},
-			wantArgs: []string{"run", "--summary-export", "summary.json", "--new-machine-readable-summary", "test.js"},
+			wantTail: []string{"--duration", "30s", "--iterations", "5", "--vus", "10", "test.js"},
 		},
 		{
-			name:    "target outputs forwarded as env vars",
-			outputs: engine.Outputs{"BASE_URI": "https://example.com", "SERVICE_TOKEN": "tok123"},
-			step:    schema.SuiteStep{Command: "test.js"},
-			wantArgs: []string{
-				"run", "--summary-export", "summary.json", "--new-machine-readable-summary",
-				"--env", "BASE_URI=https://example.com",
-				"--env", "SERVICE_TOKEN=tok123",
-				"test.js",
-			},
-		},
-		{
-			name:    "step args appended before script",
-			outputs: engine.Outputs{},
-			step: schema.SuiteStep{
-				Command: "test.js",
-				Args:    map[string]string{"vus": "10", "duration": "30s"},
-			},
-			// step.Args map iteration is non-deterministic; only check prefix/suffix
-			wantArgs: nil, // tested structurally below
-		},
-		{
-			name:    "bare flag (empty value)",
-			outputs: engine.Outputs{},
+			name: "bare flag (empty value)",
 			step: schema.SuiteStep{
 				Command: "test.js",
 				Args:    map[string]string{"no-connection-reuse": ""},
 			},
-			wantArgs: []string{"run", "--summary-export", "summary.json", "--new-machine-readable-summary", "--no-connection-reuse", "test.js"},
+			wantTail: []string{"--no-connection-reuse", "test.js"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildCmd(tt.outputs, tt.step)
-
-			if got[0] != "run" {
-				t.Errorf("first arg = %q, want %q", got[0], "run")
-			}
-			if got[len(got)-1] != "test.js" {
-				t.Errorf("last arg = %q, want %q", got[len(got)-1], "test.js")
-			}
-
-			hasSummaryExport, hasNewSummary := false, false
-			for i := 0; i < len(got); i++ {
-				if i < len(got)-1 && got[i] == "--summary-export" && got[i+1] == "summary.json" {
-					hasSummaryExport = true
-				}
-				if got[i] == "--new-machine-readable-summary" {
-					hasNewSummary = true
-				}
-			}
-			if !hasSummaryExport {
-				t.Errorf("missing --summary-export summary.json in args: %v", got)
-			}
-			if !hasNewSummary {
-				t.Errorf("missing --new-machine-readable-summary in args: %v", got)
-			}
-
-			if tt.wantArgs != nil {
-				if len(got) != len(tt.wantArgs) {
-					t.Fatalf("len = %d, want %d\ngot:  %v\nwant: %v", len(got), len(tt.wantArgs), got, tt.wantArgs)
-				}
-				for i := range tt.wantArgs {
-					if got[i] != tt.wantArgs[i] {
-						t.Errorf("args[%d] = %q, want %q", i, got[i], tt.wantArgs[i])
-					}
-				}
+			got := buildCmd(tt.step)
+			want := append(append([]string{}, prefix...), tt.wantTail...)
+			if !slices.Equal(got, want) {
+				t.Errorf("buildCmd() =\n  %v\nwant\n  %v", got, want)
 			}
 		})
 	}
@@ -142,22 +94,69 @@ func TestK6PinMatchesInstallers(t *testing.T) {
 	}
 }
 
-func TestRun_PassesDependenciesManifest(t *testing.T) {
-	t.Chdir(t.TempDir()) // no summary.json here, so Run fails after the k6 call
+func TestBuildEnv(t *testing.T) {
+	outputs := engine.Outputs{
+		"password":            "s3cret",
+		"host":                "db.example.com",
+		"api_url_abc":         "https://abc.example.com",
+		"projects_manifest":   "/tmp/run/projects.jsonl",
+		"BASE_URI":            "https://example.com",
+		"value_has_equals_ok": "a=b",
+	}
+	want := []string{
+		"BASE_URI=https://example.com",
+		"api_url_abc=https://abc.example.com",
+		"host=db.example.com",
+		"password=s3cret",
+		"projects_manifest=/tmp/run/projects.jsonl",
+		"value_has_equals_ok=a=b",
+	}
+	if got := buildEnv(outputs); !slices.Equal(got, want) {
+		t.Errorf("buildEnv() =\n  %v\nwant\n  %v", got, want)
+	}
+}
+
+// TestRun_PassesEnv checks that Run gives the target outputs and the
+// dependencies manifest to the runner as environment variables. The manifest
+// comes last, so that it takes precedence over an output of the same name.
+func TestRun_PassesEnv(t *testing.T) {
+	t.Chdir(t.TempDir())
 	var gotEnv []string
 	var gotName string
 	adapter := newWithRunner(func(_ context.Context, _ io.Writer, env []string, name string, _ ...string) ([]byte, error) {
 		gotEnv, gotName = env, name
-		return nil, nil
+		return nil, os.WriteFile("summary.json", []byte(`{"results":{"metrics":[]}}`), 0o644)
 	})
-	_, _ = adapter.Run(context.Background(), nil, schema.SuiteStep{Command: "t.js"})
-
+	outputs := engine.Outputs{"host": "db.example.com", "password": "s3cret"}
+	if _, err := adapter.Run(context.Background(), outputs, schema.SuiteStep{Command: "test.js"}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if gotName != "k6" {
 		t.Errorf("ran %q, want k6", gotName)
 	}
-	const want = `K6_DEPENDENCIES_MANIFEST={"k6":"=2.4.0","k6/x/sql":"=1.2.4","k6/x/sql/driver/postgres":"=0.3.3"}`
-	if !slices.Equal(gotEnv, []string{want}) {
-		t.Errorf("env = %v, want [%s]", gotEnv, want)
+	want := []string{
+		"host=db.example.com",
+		"password=s3cret",
+		`K6_DEPENDENCIES_MANIFEST={"k6":"=2.4.0","k6/x/sql":"=1.2.4","k6/x/sql/driver/postgres":"=0.3.3"}`,
+	}
+	if !slices.Equal(gotEnv, want) {
+		t.Errorf("env = %v, want %v", gotEnv, want)
+	}
+}
+
+// TestExecRun_EnvOverridesInherited runs a real child process: it gets the
+// parent's environment plus env, and a pair in env takes precedence over an
+// inherited variable of the same name.
+func TestExecRun_EnvOverridesInherited(t *testing.T) {
+	t.Setenv("host", "inherited")
+	t.Setenv("BENCHCTL_K6_TEST_INHERITED", "kept")
+	out, err := execRun(context.Background(), io.Discard, []string{"host=from-outputs"},
+		"sh", "-c", `printf '%s %s' "$host" "$BENCHCTL_K6_TEST_INHERITED"`)
+	if err != nil {
+		t.Fatalf("execRun: %v (output %q)", err, out)
+	}
+	if got, want := string(out), "from-outputs kept"; got != want {
+		t.Errorf("child saw %q, want %q", got, want)
 	}
 }
 
