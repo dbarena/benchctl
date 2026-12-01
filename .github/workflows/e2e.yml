@@ -33,6 +33,20 @@ jobs:
       - name: Install go-tpc
         run: mise run install-go-tpc
 
+      - name: Install k6
+        run: mise run install-k6
+
+      # k6 gets its binary with the xk6-sql extension from Grafana's build service.
+      # The cache saves the download of the binary, but k6 still asks the service on
+      # each run. The pins in the adapter decide which binary k6 gets.
+      - name: Restore k6 builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/k6/builds
+          # No restore-keys: k6 does not delete old binaries, so a restored older entry
+          # would grow by one binary with each pin change.
+          key: k6-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/adapters/k6/adapter.go') }}
+
       - name: Build benchctl
         run: mise build
 
@@ -66,5 +80,27 @@ jobs:
           echo "$OUTPUT" | grep -q "service:"
           echo "$OUTPUT" | grep -q "pg_version:"
           echo "$OUTPUT" | grep -q "NEW_ORDER"
+        env:
+          BENCHCTL_METRICS_ENDPOINT: http://127.0.0.1:8428
+
+      - name: Run k6 SQL scenario
+        run: |
+          ./benchctl run scenarios/postgres-k6-sql-local.yaml \
+            --set collector=victoriametrics
+        env:
+          BENCHCTL_METRICS_ENDPOINT: http://127.0.0.1:8428
+
+      - name: Verify k6 SQL results
+        run: |
+          RUN_ID=$(./benchctl status -a | awk 'NR==2 {print $1}')
+          for i in {1..30}; do
+            OUTPUT=$(./benchctl results "$RUN_ID" 2>&1) && break
+            echo "Attempt $i: metrics not yet available, retrying..."
+            sleep 2
+          done
+          echo "$OUTPUT"
+          # k6_version comes from the summary.json of k6, so this proves that
+          # the k6 results reached VictoriaMetrics.
+          echo "$OUTPUT" | grep -qE "^k6_version: [0-9]"
         env:
           BENCHCTL_METRICS_ENDPOINT: http://127.0.0.1:8428

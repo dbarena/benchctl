@@ -109,8 +109,40 @@ chmod +x "$GOBIN/go-tpc"
 """
 
 [tasks.install-k6]
-description = "Install the latest k6 to $GOPATH/bin for ad-hoc use with k6 scenarios"
-run = "go install go.k6.io/k6@latest"
+quiet = true
+# Keep the version equal to the k6 pin in internal/adapters/k6/adapter.go and in
+# deployments/ec2/loaddriver-k6/main.tf. If the versions differ, every k6 step
+# uses a k6 binary from Grafana's build service, also for scripts without
+# extensions.
+description = "Install the k6 release that the k6 adapter pins to $GOPATH/bin"
+run = """
+K6_VERSION=v2.4.0
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+case "$(uname -s)" in
+  Linux)
+    NAME="k6-${K6_VERSION}-linux-${ARCH}"
+    curl -fsSL -L --connect-timeout 15 --max-time 120 --retry 5 --retry-delay 10 \
+      "https://github.com/grafana/k6/releases/download/${K6_VERSION}/${NAME}.tar.gz" -o "$TMP/k6.tar.gz"
+    tar -xzf "$TMP/k6.tar.gz" -C "$TMP"
+    ;;
+  Darwin)
+    NAME="k6-${K6_VERSION}-macos-${ARCH}"
+    curl -fsSL -L --connect-timeout 15 --max-time 120 --retry 5 --retry-delay 10 \
+      "https://github.com/grafana/k6/releases/download/${K6_VERSION}/${NAME}.zip" -o "$TMP/k6.zip"
+    unzip -q "$TMP/k6.zip" -d "$TMP"
+    ;;
+  *)
+    echo "install-k6: unsupported OS $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+GOBIN=$(go env GOPATH)/bin
+mkdir -p "$GOBIN"
+mv "$TMP/$NAME/k6" "$GOBIN/k6"
+chmod +x "$GOBIN/k6"
+"""
 
 [tasks.observability-up]
 description = "Start local VictoriaMetrics + Grafana stack (VM :8428, Grafana :3000 admin/admin)"

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -75,7 +74,7 @@ func runResume(_ *cobra.Command, args []string) error {
 	runner.Store = store
 	runner.ScenarioPath = scenarioFile
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), runSignals()...)
 	defer cancel()
 
 	return runner.Resume(ctx, s, state)

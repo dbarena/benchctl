@@ -32,6 +32,9 @@ resource "random_string" "suffix" {
 locals {
   name   = "benchctl-${random_string.suffix.result}"
   ami_id = lookup(var.ami, var.region, data.aws_ami.ubuntu_arm64.id)
+
+  effective_subnet_id = var.subnet_id != null ? var.subnet_id : aws_subnet.public[0].id
+  effective_vpc_id    = var.subnet_id != null ? one(data.aws_subnet.target).vpc_id : aws_vpc.main[0].id
 }
 
 # ── AMI ───────────────────────────────────────────────────────────────────────
@@ -57,16 +60,28 @@ data "aws_ami" "ubuntu_arm64" {
   }
 }
 
-# ── VPC ───────────────────────────────────────────────────────────────────────
-# This module owns its own VPC because the target is noop (an external service,
-# not an EC2 target). A minimal single-AZ public subnet is sufficient for the
-# load driver.
+# ── VPC lookup (co-located mode) ─────────────────────────────────────────────
+# When subnet_id is set, the target module owns the VPC (for example
+# deployments/ec2/postgres). The driver goes into the target's subnet, because
+# the target accepts database traffic only from its own VPC.
+
+data "aws_subnet" "target" {
+  count = var.subnet_id != null ? 1 : 0
+  id    = var.subnet_id
+}
+
+# ── Self-provisioned VPC (standalone mode only) ──────────────────────────────
+# Created when subnet_id is not set, for a target that is an external service
+# (noop target). A minimal single-AZ public subnet is sufficient for the load
+# driver.
 
 data "aws_availability_zones" "available" {
+  count = var.subnet_id == null ? 1 : 0
   state = "available"
 }
 
 resource "aws_vpc" "main" {
+  count                = var.subnet_id == null ? 1 : 0
   cidr_block           = "10.0.0.0/16"
   enable_dns_support   = true
   enable_dns_hostnames = true
@@ -74,31 +89,35 @@ resource "aws_vpc" "main" {
 }
 
 resource "aws_internet_gateway" "main" {
-  vpc_id = aws_vpc.main.id
+  count  = var.subnet_id == null ? 1 : 0
+  vpc_id = aws_vpc.main[0].id
   tags   = merge(var.tags, { Name = "${local.name}-igw" })
 }
 
 resource "aws_subnet" "public" {
-  vpc_id            = aws_vpc.main.id
+  count             = var.subnet_id == null ? 1 : 0
+  vpc_id            = aws_vpc.main[0].id
   cidr_block        = "10.0.1.0/24"
-  availability_zone = data.aws_availability_zones.available.names[0]
+  availability_zone = data.aws_availability_zones.available[0].names[0]
   tags              = merge(var.tags, { Name = "${local.name}-public" })
 }
 
 resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.main.id
+  count  = var.subnet_id == null ? 1 : 0
+  vpc_id = aws_vpc.main[0].id
 
   route {
     cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.main.id
+    gateway_id = aws_internet_gateway.main[0].id
   }
 
   tags = merge(var.tags, { Name = "${local.name}-rt-public" })
 }
 
 resource "aws_route_table_association" "public" {
-  subnet_id      = aws_subnet.public.id
-  route_table_id = aws_route_table.public.id
+  count          = var.subnet_id == null ? 1 : 0
+  subnet_id      = aws_subnet.public[0].id
+  route_table_id = aws_route_table.public[0].id
 }
 
 # ── SSH key pair ──────────────────────────────────────────────────────────────
@@ -127,7 +146,7 @@ resource "local_file" "driver_key" {
 
 resource "aws_security_group" "driver" {
   name   = "${local.name}-driver"
-  vpc_id = aws_vpc.main.id
+  vpc_id = local.effective_vpc_id
 
   # SSH — benchctl bootstraps the driver from the laptop over SSH.
   ingress {
@@ -169,11 +188,12 @@ locals {
     # curl ships on the stock Ubuntu server AMI already, so this needs no
     # apt-get at all -- one less dependency on the (occasionally flaky, see
     # below) apt mirror for the common case.
-    # Fetch the latest release from GitHub API and download the appropriate binary.
+    # Keep K6_VERSION equal to the k6 pin in internal/adapters/k6/adapter.go.
+    # If the versions differ, every k6 step uses a k6 binary from Grafana's
+    # build service, also for scripts without extensions.
+    K6_VERSION=v2.4.0
     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    DOWNLOAD_URL=$(curl -fsSL -L --connect-timeout 15 --max-time 60 --retry 5 --retry-delay 10 https://api.github.com/repos/grafana/k6/releases/latest | \
-      grep -o "\"browser_download_url\": \"[^\"]*linux-$${ARCH}\.tar\.gz\"" | \
-      cut -d'"' -f4)
+    DOWNLOAD_URL="https://github.com/grafana/k6/releases/download/$${K6_VERSION}/k6-$${K6_VERSION}-linux-$${ARCH}.tar.gz"
     curl -fsSL -L --connect-timeout 15 --max-time 120 --retry 5 --retry-delay 10 "$${DOWNLOAD_URL}" -o /tmp/k6.tar.gz
     tar -xzf /tmp/k6.tar.gz -C /tmp/
     mv /tmp/k6*/k6 /usr/local/bin/k6
@@ -228,7 +248,8 @@ locals {
 resource "aws_instance" "driver" {
   ami                                  = local.ami_id
   instance_type                        = var.instance_type
-  subnet_id                            = aws_subnet.public.id
+  subnet_id                            = local.effective_subnet_id
+  placement_group                      = var.placement_group_name
   vpc_security_group_ids               = [aws_security_group.driver.id]
   key_name                             = aws_key_pair.driver.key_name
   associate_public_ip_address          = true

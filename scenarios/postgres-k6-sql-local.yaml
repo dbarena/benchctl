@@ -1,0 +1,79 @@
+# postgres-k6-sql-local.yaml: k6 with xk6-sql against Postgres, local docker-compose
+#
+# Smoke test for the k6 adapter. It needs k6 v2 in PATH (mise run install-k6).
+# On first use, k6 downloads a binary with the pinned xk6-sql extension, then
+# runs scenarios/k6/sql-smoke.js, which sends raw SQL to the Postgres service.
+# benchctl resolves the script path relative to this file, locally and on a
+# remote driver. Run the scenario from the repository root, because the Docker
+# Compose service path is relative.
+apiVersion: bench/v1
+kind: Scenario
+metadata:
+  name: postgres-k6-sql-local
+  labels:
+    engine: postgres
+    workload: k6-sql
+    platform: local
+inputs:
+  postgres_docker_image:
+    type: string
+    default: "postgres:17"
+    description: Docker image for the Postgres service
+  collector:
+    type: string
+    default: stdout
+    description: Collector provider to emit results to
+  effective_date:
+    type: string
+    default: ""
+    description: 'Metric timestamp override: "auto" (today, UTC midnight), "YYYYMMDD" (backfill), or empty for now'
+  file_enabled:
+    type: bool
+    default: false
+    description: Whether to write a results file to disk
+  ssl_mode:
+    type: string
+    default: disable
+    description: Postgres SSL mode for the docker-compose service
+  db_user:
+    type: string
+    default: "bench"
+    description: Postgres user name for the docker-compose service
+  db_password:
+    type: string
+    default: "bench"
+    description: Postgres password for the docker-compose service
+target:
+  provider: docker-compose
+  config:
+    services:
+      - name: postgres
+        definition: ./services/postgres/docker-compose.yml
+        vars:
+          image: "{{ inputs.postgres_docker_image }}"
+          user: "{{ inputs.db_user }}"
+          password: "{{ inputs.db_password }}"
+          # The image creates a database with the name of the user.
+          db: "{{ inputs.db_user }}"
+          sslmode: "{{ inputs.ssl_mode }}"
+suite:
+  benchmarks:
+    - name: postgres
+      using: postgres
+      steps:
+        - name: get-pg-version
+          type: metadata
+          command: sql
+          args:
+            name: pg_version
+            query: "SELECT version()"
+        - name: sql-smoke
+          type: k6
+          command: k6/sql-smoke.js
+driver:
+  provider: local
+collector:
+  provider: "{{ inputs.collector }}"
+  config:
+    effective_date: "{{ inputs.effective_date }}"
+    file_enabled: "{{ inputs.file_enabled }}"

@@ -1,14 +1,18 @@
 # deployments/ec2/loaddriver-k6
 
 OpenTofu module that provisions a k6 load driver instance on EC2 (Graviton4 ARM64,
-`c8gd.xlarge` by default). The module places the instance in the same subnet
-as the target, so benchmark traffic stays within the VPC.
+`c8gd.xlarge` by default). With `subnet_id`, the module places the instance in
+the same subnet as the target, so benchmark traffic stays within the VPC.
+Without `subnet_id`, it creates its own VPC, for a target that is an external
+service.
 
 ## Inputs
 
 | Variable | Description |
 |----------|-------------|
 | `instance_type` | EC2 instance type (e.g. `c8gd.xlarge`) |
+| `subnet_id` | Subnet of the target (`target.outputs.subnet_id`). When not set, the module creates its own VPC. |
+| `placement_group_name` | Placement group of the target (`target.outputs.placement_group_name`). When not set, the driver is in no placement group. |
 
 ## Outputs
 
@@ -19,7 +23,7 @@ as the target, so benchmark traffic stays within the VPC.
 
 ## User data
 
-Installs k6 (pre-built binary from GitHub releases) at `/usr/local/bin/k6`.
+Installs the k6 release that the k6 adapter pins (pre-built binary from GitHub releases) at `/usr/local/bin/k6`. For each k6 step whose script imports an extension, k6 gets a binary with the pinned extensions from Grafana's build service, so the instance needs access to the internet.
 
 ## Script upload
 

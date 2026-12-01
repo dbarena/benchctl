@@ -35,6 +35,18 @@ variable "instance_type" {
   default     = "c8gd.xlarge"
 }
 
+variable "subnet_id" {
+  description = "Subnet ID where the driver will be placed. Pass target.outputs.subnet_id to co-locate with the postgres module. When null, the module creates its own VPC and subnet."
+  type        = string
+  default     = null
+}
+
+variable "placement_group_name" {
+  description = "Name of the cluster placement group. Pass target.outputs.placement_group_name to share hardware with the target. When null, the driver is in no placement group."
+  type        = string
+  default     = null
+}
+
 variable "region" {
   description = "AWS region to deploy into."
   type        = string
@@ -54,7 +66,7 @@ variable "ami" {
   type        = map(string)
   default = {
     "eu-central-1" = "ami-0acc733af7bf42eeb"
-    "us-east-1" = "ami-0e1ab5c876cc030e8"
+    "us-east-1"    = "ami-0e1ab5c876cc030e8"
   }
 }
 
