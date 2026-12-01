@@ -32,9 +32,19 @@ const url =
   ":" +
   __ENV.port +
   "/" +
-  __ENV.db +
+  encodeURIComponent(__ENV.db) +
   "?sslmode=" +
   (__ENV.sslmode || "disable");
+
+// Returns msg without the password. A driver error can contain the whole URL,
+// and the script logs such errors.
+function redact(msg) {
+  const pw = __ENV.password;
+  if (!pw) {
+    return msg;
+  }
+  return msg.split(encodeURIComponent(pw)).join("***").split(pw).join("***");
+}
 
 // One connection handle per VU. It stays undefined during init.
 let db;
@@ -60,7 +70,7 @@ export default function () {
   try {
     smoke();
   } catch (e) {
-    console.error("unexpected error: " + e);
+    console.error("unexpected error: " + redact(String(e)));
     check(String(e), { "no unexpected error": () => false });
   }
 }
@@ -77,7 +87,7 @@ function smoke() {
       "a: sql.open works outside the init context": (e) => e === "",
     });
     if (openError !== "") {
-      console.error("sql.open failed: " + openError);
+      console.error("sql.open failed: " + redact(openError));
       return;
     }
   }

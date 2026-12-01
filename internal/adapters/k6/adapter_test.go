@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,6 +64,7 @@ func TestBuildCmd(t *testing.T) {
 func TestVersionInfo_ReportsPins(t *testing.T) {
 	info := New().VersionInfo(context.Background())
 	want := map[string]string{
+		"k6_version":                         "v2.4.0",
 		"k6_xk6_sql_version":                 "v1.2.4",
 		"k6_xk6_sql_driver_postgres_version": "v0.3.3",
 	}
@@ -412,9 +415,35 @@ func TestExecRun_CancelKillsChildAfterStopWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse child PID from %q: %v", out, err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	requireStopped(t, pid)
+}
 
-	// The init process removes the killed child shortly after, so poll.
+// If k6 exits while its child k6 still runs, for example because something
+// killed the parent k6, execRun must stop the child. Otherwise the child can
+// still run during the next step.
+func TestExecRun_KillsChildAfterParentExits(t *testing.T) {
+	old := stopWait
+	stopWait = 200 * time.Millisecond
+	t.Cleanup(func() { stopWait = old })
+
+	// The shell prints the PID of its child and exits with code 0. The child
+	// keeps the output pipe open, so execRun returns after stopWait.
+	out, err := execRun(context.Background(), io.Discard, nil, "sh", "-c", `(exec sleep 30) & echo $!`)
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Errorf("execRun error = %v, want %v", err, exec.ErrWaitDelay)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse child PID from %q: %v", out, err)
+	}
+	requireStopped(t, pid)
+}
+
+// requireStopped fails the test if the process pid does not stop within 5s.
+// The init process removes a killed child shortly after the kill, so it polls.
+func requireStopped(t *testing.T, pid int) {
+	t.Helper()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	deadline := time.Now().Add(5 * time.Second)
 	for syscall.Kill(pid, 0) == nil {
 		if time.Now().After(deadline) {

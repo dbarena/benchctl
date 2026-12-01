@@ -15,7 +15,9 @@ concurrency:
 
 jobs:
   e2e-local:
-    runs-on: ubuntu-latest
+    # arm64, like the EC2 load driver. k6 gets its binary with xk6-sql per
+    # platform, so this job tests the binary that the EC2 load driver uses.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     env:
       BENCHCTL_STORE_MODE: local
@@ -99,8 +101,19 @@ jobs:
             sleep 2
           done
           echo "$OUTPUT"
-          # k6_version comes from the summary.json of k6, so this proves that
-          # the k6 results reached VictoriaMetrics.
-          echo "$OUTPUT" | grep -qE "^k6_version: [0-9]"
+          # k6_version shows the k6 pin of the adapter.
+          echo "$OUTPUT" | grep -qE "^k6_version: v[0-9]"
+          # benchctl results does not show k6 metrics, so ask VictoriaMetrics
+          # if k6 metrics of this run arrived. A result without series has no
+          # "value".
+          QUERY="count(last_over_time({__name__=~\"k6_.+\",run_id=\"$RUN_ID\"}[1h]))"
+          for i in {1..30}; do
+            RESP=$(curl -sf http://127.0.0.1:8428/api/v1/query --data-urlencode "query=$QUERY") || RESP=""
+            [[ $RESP == *'"value"'* ]] && exit 0
+            echo "Attempt $i: k6 metrics not yet available, retrying..."
+            sleep 2
+          done
+          echo "No k6 metrics for run $RUN_ID" >&2
+          exit 1
         env:
           BENCHCTL_METRICS_ENDPOINT: http://127.0.0.1:8428

@@ -16,16 +16,17 @@ runs:
       shell: bash
       run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-    # One shared key across every workflow: they all compile the same dependency set, so
-    # a single entry serves all of them. Caches written during a pull_request run land in
-    # that PR's own scope, so only the runs on main (see each workflow's push trigger)
-    # populate the scope that PRs can actually read from.
+    # Every workflow compiles the same dependency set, so all workflows on one architecture
+    # share one key. The e2e job runs on arm64 and the others on x64, so there are two
+    # entries. Caches written during a pull_request run land in that PR's own scope, so
+    # only the runs on main (see each workflow's push trigger) populate the scope that PRs
+    # can actually read from.
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cache/go-build
           ~/go/pkg/mod
           ~/.cache/golangci-lint
-        key: go-${{ runner.os }}-${{ hashFiles('go.sum', 'go.mod', 'mise.toml') }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'go.mod', 'mise.toml') }}
         restore-keys: |
-          go-${{ runner.os }}-
+          go-${{ runner.os }}-${{ runner.arch }}-

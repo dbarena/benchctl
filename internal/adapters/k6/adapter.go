@@ -33,10 +33,9 @@ type cmdRunner func(ctx context.Context, out io.Writer, env []string, name strin
 // script imports a pinned extension, or if the k6 in PATH has a different
 // version than the k6 pin. Then it runs that binary.
 //
-// k6 has no label: the k6_version info label comes from summary.json, which
-// shows the k6 version that ran.
+// label is the name of the info label that shows the pin. Every pin needs one.
 var pins = []struct{ dependency, version, label string }{
-	{"k6", "v2.4.0", ""},
+	{"k6", "v2.4.0", "k6_version"},
 	{"k6/x/sql", "v1.2.4", "k6_xk6_sql_version"},
 	{"k6/x/sql/driver/postgres", "v0.3.3", "k6_xk6_sql_driver_postgres_version"},
 }
@@ -81,14 +80,13 @@ func (a *Adapter) Run(ctx context.Context, outputs engine.Outputs, step schema.S
 	return metrics, nil
 }
 
-// VersionInfo returns the pinned versions of the k6 extensions. k6 runs with
-// these versions unless a script sets its own "use k6" directive.
+// VersionInfo returns the pinned versions of k6 and its extensions. k6 runs
+// with these versions unless a script sets its own "use k6" directive. The
+// summary.json of k6 does not show the k6 version that ran.
 func (a *Adapter) VersionInfo(context.Context) map[string]string {
 	info := make(map[string]string, len(pins))
 	for _, p := range pins {
-		if p.label != "" {
-			info[p.label] = p.version
-		}
+		info[p.label] = p.version
 	}
 	return info
 }
@@ -408,7 +406,7 @@ func mapK6MetricName(k6Name string) string {
 	return "k6_" + k6Name
 }
 
-// stopWait is how long execRun waits for k6 to stop after ctx ends, before it
+// stopWait is how long execRun waits after ctx ends or k6 exits, before it
 // kills all processes in the k6 process group. It is a variable for tests.
 var stopWait = 30 * time.Second
 
@@ -440,9 +438,11 @@ func execRun(ctx context.Context, out io.Writer, env []string, name string, args
 	cmd.Stdout = w
 	cmd.Stderr = w
 	err := cmd.Run()
-	if ctx.Err() != nil && cmd.Process != nil {
-		// After stopWait, os/exec kills only the k6 that it started. A child
-		// k6 that did not stop after SIGTERM can still run, so kill the group.
+	if cmd.Process != nil {
+		// os/exec kills only the k6 that it started. A child k6 can still run,
+		// for example if it did not stop after SIGTERM, or if something killed
+		// the parent k6. So kill the group. If no process of the group runs,
+		// the kill does nothing.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	return buf.Bytes(), err
