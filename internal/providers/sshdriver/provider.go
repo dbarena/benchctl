@@ -478,6 +478,8 @@ var fetchArtifactPaths = []string{
 	"benchctl/resume.log",
 	"results_*.json",
 	"raw_samples_*.csv",
+	// Raw k6 samples that a k6 step writes with `out: csv=raw_k6_<name>.csv.gz`.
+	"raw_k6_*.csv.gz",
 	engine.StepWindowsFilename,
 }
 

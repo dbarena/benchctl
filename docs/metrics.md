@@ -55,3 +55,33 @@ BENCHCTL_METRICS_ENDPOINT=https://victoria.example.com \
 BENCHCTL_METRICS_TOKEN=<token> \
   ./benchctl run --async my-scenario.yaml --set collector=victoriametrics
 ```
+
+## k6 metrics
+
+The k6 adapter turns every k6 metric into the metric family `k6_<name>`. A trend has one series per stat, with the label `stat`, for example `stat="p99"`.
+
+**Trend stats.** Set the stats with the step argument `summary-trend-stats`, for example `summary-trend-stats: "med,p(90),p(99),count"`. The adapter writes a percentile `p(99)` as `stat="p99"`. The adapter uses the legacy summary format on purpose: the summary format of `--new-machine-readable-summary` has a fixed set of trend stats (avg, min, med, max, p90, p95) and leaves out `p(99)` and `count` (checked with k6 v2.4.0).
+
+**Submetrics and tags.** k6 writes a submetric to the summary only if the script has a threshold for it. To get a submetric, add a threshold that always passes:
+
+```javascript
+export const options = {
+  thresholds: {
+    'sql_req_duration{phase:measure,tier:light,op:read}': ['max>=0'],
+  },
+};
+```
+
+The adapter turns the tags of the submetric into labels of the same family:
+
+```
+k6_sql_req_duration{type="trend",stat="p99",phase="measure",tier="light",op="read",run_id="…"} 23.4
+```
+
+- A tag name must be a valid label name (`[a-zA-Z_][a-zA-Z0-9_]*`). The adapter skips a submetric with an invalid tag name and prints a warning.
+- A tag name that the adapter, the engine or a target provider also sets as a label (`type`, `stat`, `step`, `run_id`, `scenario`, `benchmark`, `service`, `iteration`, `project_id`, or a name that starts with `fixture_` or `__`) gets the prefix `tag_`, for example `tag_stat`. The tags `name` and `value` also get the prefix, because they are fields of each record in `results_*.json`. For example, k6's default HTTP tag `name` becomes the label `tag_name`. A tag overwrites a label from the scenario's `metadata.labels` that has the same name.
+- `http_req_duration` always has the label `expected_response`. Without the tag, its value is `null`.
+
+**Cardinality.** Each submetric gives one series per stat and run. For example, 400 submetrics with 4 stats give 1,600 series per run. Limit the stats with `summary-trend-stats` to the ones that a dashboard uses.
+
+**Raw samples.** A step can write every sample to a file with the step argument `out`, for example `out: "csv=raw_k6_density.csv.gz"`. On a remote driver, `benchctl fetch` copies files named `raw_k6_*.csv.gz` from the home directory of the driver, where k6 runs.

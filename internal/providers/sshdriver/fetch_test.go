@@ -115,6 +115,7 @@ func TestPackArtifactsCmd_CopiesEveryKnownArtifact(t *testing.T) {
 		"benchctl/resume.log",
 		"results_*.json",
 		"raw_samples_*.csv",
+		"raw_k6_*.csv.gz",
 		engine.StepWindowsFilename,
 		"/tmp/some-fetch.tar.gz",
 	} {
