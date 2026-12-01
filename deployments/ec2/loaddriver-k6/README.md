@@ -3,8 +3,9 @@
 OpenTofu module that provisions a k6 load driver instance on EC2 (Graviton4 ARM64,
 `c8gd.xlarge` by default). With `subnet_id`, the module places the instance in
 the same subnet as the target, so benchmark traffic stays within the VPC.
-Without `subnet_id`, it creates its own VPC, for a target that is an external
-service.
+Without `subnet_id`, it creates its own dual-stack VPC (IPv4 and IPv6), for a
+target that is an external service, such as Supabase projects whose direct
+database host has an IPv6 address.
 
 ## Inputs
 
