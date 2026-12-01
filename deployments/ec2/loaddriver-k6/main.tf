@@ -72,8 +72,10 @@ data "aws_subnet" "target" {
 
 # ── Self-provisioned VPC (standalone mode only) ──────────────────────────────
 # Created when subnet_id is not set, for a target that is an external service
-# (noop target). A minimal single-AZ public subnet is sufficient for the load
-# driver.
+# (noop or supabase target). A minimal single-AZ public subnet is sufficient
+# for the load driver. The VPC and the subnet are dual-stack, as in
+# loaddriver_gotpc, so that the driver can reach a Supabase project's direct
+# database host over IPv6.
 
 data "aws_availability_zones" "available" {
   count = var.subnet_id == null ? 1 : 0
@@ -81,11 +83,12 @@ data "aws_availability_zones" "available" {
 }
 
 resource "aws_vpc" "main" {
-  count                = var.subnet_id == null ? 1 : 0
-  cidr_block           = "10.0.0.0/16"
-  enable_dns_support   = true
-  enable_dns_hostnames = true
-  tags                 = merge(var.tags, { Name = "${local.name}-vpc" })
+  count                            = var.subnet_id == null ? 1 : 0
+  cidr_block                       = "10.0.0.0/16"
+  assign_generated_ipv6_cidr_block = true
+  enable_dns_support               = true
+  enable_dns_hostnames             = true
+  tags                             = merge(var.tags, { Name = "${local.name}-vpc" })
 }
 
 resource "aws_internet_gateway" "main" {
@@ -95,11 +98,13 @@ resource "aws_internet_gateway" "main" {
 }
 
 resource "aws_subnet" "public" {
-  count             = var.subnet_id == null ? 1 : 0
-  vpc_id            = aws_vpc.main[0].id
-  cidr_block        = "10.0.1.0/24"
-  availability_zone = data.aws_availability_zones.available[0].names[0]
-  tags              = merge(var.tags, { Name = "${local.name}-public" })
+  count                           = var.subnet_id == null ? 1 : 0
+  vpc_id                          = aws_vpc.main[0].id
+  cidr_block                      = "10.0.1.0/24"
+  ipv6_cidr_block                 = cidrsubnet(aws_vpc.main[0].ipv6_cidr_block, 8, 1)
+  availability_zone               = data.aws_availability_zones.available[0].names[0]
+  assign_ipv6_address_on_creation = true
+  tags                            = merge(var.tags, { Name = "${local.name}-public" })
 }
 
 resource "aws_route_table" "public" {
@@ -109,6 +114,11 @@ resource "aws_route_table" "public" {
   route {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.main[0].id
+  }
+
+  route {
+    ipv6_cidr_block = "::/0"
+    gateway_id      = aws_internet_gateway.main[0].id
   }
 
   tags = merge(var.tags, { Name = "${local.name}-rt-public" })
@@ -163,6 +173,12 @@ resource "aws_vpc_security_group_egress_rule" "driver_all" {
   security_group_id = aws_security_group.driver.id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_egress_rule" "driver_all_ipv6" {
+  security_group_id = aws_security_group.driver.id
+  ip_protocol       = "-1"
+  cidr_ipv6         = "::/0"
 }
 
 # ── User data ─────────────────────────────────────────────────────────────────
@@ -253,6 +269,7 @@ resource "aws_instance" "driver" {
   vpc_security_group_ids               = [aws_security_group.driver.id]
   key_name                             = aws_key_pair.driver.key_name
   associate_public_ip_address          = true
+  ipv6_address_count                   = var.subnet_id == null ? 1 : 0
   instance_initiated_shutdown_behavior = "terminate"
 
   user_data = local.user_data
