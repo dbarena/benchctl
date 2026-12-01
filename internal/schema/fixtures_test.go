@@ -1,6 +1,7 @@
 package schema_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -443,5 +444,32 @@ func TestLoadAndValidateEchoFixturesDemo(t *testing.T) {
 	}
 	if len(s.Suite.Fixtures) != 3 {
 		t.Errorf("len(fixtures) = %d, want 3", len(s.Suite.Fixtures))
+	}
+}
+
+func TestValidateK6Step_EnvArgs(t *testing.T) {
+	tests := []struct {
+		key     string
+		wantErr bool
+	}{
+		{"env.profile", false},
+		{"vus", false},
+		{"env.", true},
+		{"env.a=b", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			s := fixtureScenario(nil)
+			s.Suite.Benchmarks[0].Steps = []schema.SuiteStep{
+				{Name: "load", Type: "k6", Command: "load.js", Args: map[string]string{tt.key: "x"}},
+			}
+			err := s.Validate()
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), strconv.Quote(tt.key))) {
+				t.Errorf("Validate: error %v, want an error that names %q", err, tt.key)
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+		})
 	}
 }

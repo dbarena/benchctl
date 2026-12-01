@@ -5,12 +5,28 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
+
+// K6EnvArgPrefix marks a k6 step argument that becomes an environment
+// variable of the k6 process instead of a k6 option.
+const K6EnvArgPrefix = "env."
+
+// K6EnvArgName returns NAME for the k6 step argument "env.NAME". ok is false
+// for an argument without the prefix. err is not nil if NAME is empty or
+// contains "=".
+func K6EnvArgName(key string) (name string, ok bool, err error) {
+	name, ok = strings.CutPrefix(key, K6EnvArgPrefix)
+	if ok && (name == "" || strings.Contains(name, "=")) {
+		return "", true, fmt.Errorf("k6 argument %q: the name after %q must be non-empty and must not contain \"=\"", key, K6EnvArgPrefix)
+	}
+	return name, ok, nil
+}
 
 // Load reads and parses a scenario YAML file.
 func Load(path string) (*Scenario, error) {
@@ -158,6 +174,13 @@ func (s *Scenario) Validate() error {
 			}
 			if step.Type == "shell" && step.Args["command"] == "" {
 				return fmt.Errorf("suite.benchmarks[%d].steps[%d] (%q): type \"shell\" requires args.command", i, j, step.Name)
+			}
+			if step.Type == "k6" {
+				for _, k := range slices.Sorted(maps.Keys(step.Args)) {
+					if _, _, err := K6EnvArgName(k); err != nil {
+						return fmt.Errorf("suite.benchmarks[%d].steps[%d] (%q): %w", i, j, step.Name, err)
+					}
+				}
 			}
 		}
 	}

@@ -48,6 +48,14 @@ func TestBuildCmd(t *testing.T) {
 			},
 			wantTail: []string{"--no-connection-reuse", "test.js"},
 		},
+		{
+			name: "env args are not options",
+			step: schema.SuiteStep{
+				Command: "test.js",
+				Args:    map[string]string{"env.profile": "p.json", "vus": "1"},
+			},
+			wantTail: []string{"--vus", "1", "test.js"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -145,6 +153,64 @@ func TestRun_PassesEnv(t *testing.T) {
 	}
 	if !slices.Equal(gotEnv, want) {
 		t.Errorf("env = %v, want %v", gotEnv, want)
+	}
+}
+
+// TestRun_PassesStepEnv checks that the env. argument "env.NAME" becomes the
+// environment variable NAME. It comes after the target outputs, so that it
+// takes precedence over an output of the same name, and before the
+// dependencies manifest.
+func TestRun_PassesStepEnv(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var gotEnv, gotArgs []string
+	adapter := newWithRunner(func(_ context.Context, _ io.Writer, env []string, _ string, args ...string) ([]byte, error) {
+		gotEnv, gotArgs = env, args
+		return nil, os.WriteFile("summary.json", []byte(`{"metrics":{}}`), 0o644)
+	})
+	outputs := engine.Outputs{"host": "db.example.com", "profile": "from-outputs"}
+	step := schema.SuiteStep{
+		Command: "test.js",
+		Args:    map[string]string{"env.settle_minutes": "60", "env.profile": "profiles/n550-typical.json", "env.empty": ""},
+	}
+	if _, err := adapter.Run(context.Background(), outputs, step); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []string{
+		"host=db.example.com",
+		"profile=from-outputs",
+		"empty=",
+		"profile=profiles/n550-typical.json",
+		"settle_minutes=60",
+		`K6_DEPENDENCIES_MANIFEST={"k6":"=2.4.0","k6/x/sql":"=1.2.4","k6/x/sql/driver/postgres":"=0.3.3"}`,
+	}
+	if !slices.Equal(gotEnv, want) {
+		t.Errorf("env =\n  %v\nwant\n  %v", gotEnv, want)
+	}
+	for _, a := range gotArgs {
+		if strings.Contains(a, "n550-typical") {
+			t.Errorf("k6 command line %v holds the value of an env arg", gotArgs)
+		}
+	}
+}
+
+func TestRun_RejectsInvalidEnvArg(t *testing.T) {
+	for _, key := range []string{"env.", "env.a=b"} {
+		t.Run(key, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			ran := false
+			adapter := newWithRunner(func(context.Context, io.Writer, []string, string, ...string) ([]byte, error) {
+				ran = true
+				return nil, nil
+			})
+			step := schema.SuiteStep{Command: "test.js", Args: map[string]string{key: "x"}}
+			_, err := adapter.Run(context.Background(), nil, step)
+			if err == nil || !strings.Contains(err.Error(), strconv.Quote(key)) {
+				t.Errorf("Run with arg %q: error %v, want an error that names the arg", key, err)
+			}
+			if ran {
+				t.Errorf("Run with arg %q started k6", key)
+			}
+		})
 	}
 }
 
