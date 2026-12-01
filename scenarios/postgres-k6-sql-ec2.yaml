@@ -1,0 +1,110 @@
+# postgres-k6-sql-ec2.yaml: k6 with xk6-sql against Postgres on EC2
+#
+# EC2 version of postgres-k6-sql-local.yaml. The target is Postgres on an EC2
+# instance, and the load driver is an EC2 instance in the subnet of the
+# target. The driver installs the pinned k6 release. On the first k6 step, k6
+# gets a binary with the pinned xk6-sql extension from Grafana's build
+# service, then runs scenarios/k6/sql-smoke.js. benchctl copies the k6
+# directory next to this file to the driver. Run the scenario from the
+# repository root, because the module and service paths are relative.
+apiVersion: bench/v1
+kind: Scenario
+metadata:
+  name: postgres-k6-sql-ec2
+  labels:
+    engine: postgres
+    workload: k6-sql
+    platform: ec2
+inputs:
+  postgres_docker_image:
+    type: string
+    default: "postgres:17"
+    description: Docker image for the Postgres service
+  driver_instance_type:
+    type: string
+    default: c8gd.xlarge
+    description: Instance type of the load driver instance
+  target_instance_type:
+    type: string
+    default: c8gd.xlarge
+    description: Instance type of the target instance
+  region:
+    type: string
+    default: "eu-central-1"
+    description: AWS region to pick
+  collector:
+    type: string
+    default: stdout
+    description: Collector provider to emit results to
+  effective_date:
+    type: string
+    default: ""
+    description: 'Metric timestamp override: "auto" (today, UTC midnight), "YYYYMMDD" (backfill), or empty for now'
+  file_enabled:
+    type: bool
+    default: false
+    description: Whether to write a results file to disk
+  ssl_mode:
+    type: string
+    default: disable
+    description: Postgres SSL mode for the docker-compose service
+  db_user:
+    type: string
+    default: "bench"
+    description: Postgres user name for the docker-compose service
+  db_password:
+    type: string
+    default: "bench"
+    description: Postgres password for the docker-compose service
+target:
+  provider: opentofu
+  config:
+    module: ./deployments/ec2/postgres
+    services:
+      - name: postgres
+        definition: ./services/postgres/docker-compose.yml
+        vars:
+          image: "{{ inputs.postgres_docker_image }}"
+          pgdata_volume: /mnt/nvme/pgdata
+          # Ubuntu 24.04 uses nftables; Docker's iptables-based DNAT (bridge mode) breaks
+          # after reboot. host networking bypasses iptables and is thus robust against restarts.
+          network_mode: host
+          user: "{{ inputs.db_user }}"
+          password: "{{ inputs.db_password }}"
+          # The init script of the service creates this database, and the target
+          # module reports the same name.
+          db: tpcc
+          sslmode: "{{ inputs.ssl_mode }}"
+    vars:
+      instance_type: "{{ inputs.target_instance_type }}"
+      region: "{{ inputs.region }}"
+      pg_user: "{{ inputs.db_user }}"
+      pg_password: "{{ inputs.db_password }}"
+suite:
+  benchmarks:
+    - name: postgres
+      using: postgres
+      steps:
+        - name: get-pg-version
+          type: metadata
+          command: sql
+          args:
+            name: pg_version
+            query: "SELECT version()"
+        - name: sql-smoke
+          type: k6
+          command: k6/sql-smoke.js
+driver:
+  provider: ec2
+  config:
+    module: ./deployments/ec2/loaddriver-k6
+    vars:
+      instance_type: "{{ inputs.driver_instance_type }}"
+      region: "{{ inputs.region }}"
+      subnet_id: "{{ target.outputs.subnet_id }}"
+      placement_group_name: "{{ target.outputs.placement_group_name }}"
+collector:
+  provider: "{{ inputs.collector }}"
+  config:
+    effective_date: "{{ inputs.effective_date }}"
+    file_enabled: "{{ inputs.file_enabled }}"

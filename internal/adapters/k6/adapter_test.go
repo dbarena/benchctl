@@ -1,15 +1,20 @@
 package k6
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/dbarena/benchctl/internal/engine"
 	"github.com/dbarena/benchctl/internal/schema"
@@ -56,6 +61,43 @@ func TestBuildCmd(t *testing.T) {
 	}
 }
 
+func TestVersionInfo_ReportsPins(t *testing.T) {
+	info := New().VersionInfo(context.Background())
+	want := map[string]string{
+		"k6_version":                         "v2.4.0",
+		"k6_xk6_sql_version":                 "v1.2.4",
+		"k6_xk6_sql_driver_postgres_version": "v0.3.3",
+	}
+	if !maps.Equal(info, want) {
+		t.Errorf("VersionInfo = %v, want %v", info, want)
+	}
+}
+
+// mise run install-k6, the remote load driver and the README must name the
+// pinned k6 release. Otherwise every k6 step uses a k6 binary from Grafana's build
+// service, also for scripts without extensions.
+func TestK6PinMatchesInstallers(t *testing.T) {
+	var k6 string
+	for _, p := range pins {
+		if p.dependency == "k6" {
+			k6 = p.version
+		}
+	}
+	for file, want := range map[string]string{
+		"../../../mise.toml":                             "\nK6_VERSION=" + k6 + "\n",
+		"../../../deployments/ec2/loaddriver-k6/main.tf": " K6_VERSION=" + k6 + "\n",
+		"../../../README.md":                             "Install k6 " + k6 + ".",
+	} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s lacks %q; keep it equal to the k6 pin", file, strings.TrimSpace(want))
+		}
+	}
+}
+
 func TestBuildEnv(t *testing.T) {
 	outputs := engine.Outputs{
 		"password":            "s3cret",
@@ -78,20 +120,30 @@ func TestBuildEnv(t *testing.T) {
 	}
 }
 
-// TestRun_PassesOutputsAsEnv checks that Run gives the target outputs to the
-// runner as environment variables.
-func TestRun_PassesOutputsAsEnv(t *testing.T) {
+// TestRun_PassesEnv checks that Run gives the target outputs and the
+// dependencies manifest to the runner as environment variables. The manifest
+// comes last, so that it takes precedence over an output of the same name.
+func TestRun_PassesEnv(t *testing.T) {
 	t.Chdir(t.TempDir())
 	var gotEnv []string
-	adapter := newWithRunner(func(_ context.Context, _ io.Writer, env []string, _ string, _ ...string) ([]byte, error) {
-		gotEnv = env
+	var gotName string
+	adapter := newWithRunner(func(_ context.Context, _ io.Writer, env []string, name string, _ ...string) ([]byte, error) {
+		gotEnv, gotName = env, name
 		return nil, os.WriteFile("summary.json", []byte(`{"metrics":{}}`), 0o644)
 	})
 	outputs := engine.Outputs{"host": "db.example.com", "password": "s3cret"}
 	if _, err := adapter.Run(context.Background(), outputs, schema.SuiteStep{Command: "test.js"}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if want := []string{"host=db.example.com", "password=s3cret"}; !slices.Equal(gotEnv, want) {
+	if gotName != "k6" {
+		t.Errorf("ran %q, want k6", gotName)
+	}
+	want := []string{
+		"host=db.example.com",
+		"password=s3cret",
+		`K6_DEPENDENCIES_MANIFEST={"k6":"=2.4.0","k6/x/sql":"=1.2.4","k6/x/sql/driver/postgres":"=0.3.3"}`,
+	}
+	if !slices.Equal(gotEnv, want) {
 		t.Errorf("env = %v, want %v", gotEnv, want)
 	}
 }
@@ -109,26 +161,6 @@ func TestExecRun_EnvOverridesInherited(t *testing.T) {
 	}
 	if got, want := string(out), "from-outputs kept"; got != want {
 		t.Errorf("child saw %q, want %q", got, want)
-	}
-}
-
-func TestVersionInfo_Success(t *testing.T) {
-	const sample = `{"commit":"devel","go_arch":"arm64","go_os":"darwin","go_version":"go1.26.5","version":"v2.2.0"}`
-	adapter := newWithRunner(func(_ context.Context, _ io.Writer, _ []string, _ string, _ ...string) ([]byte, error) {
-		return []byte(sample), nil
-	})
-	info := adapter.VersionInfo(context.Background())
-	if got := info["k6_version"]; got != "v2.2.0" {
-		t.Errorf("k6_version = %q, want v2.2.0", got)
-	}
-}
-
-func TestVersionInfo_Failure(t *testing.T) {
-	adapter := newWithRunner(func(_ context.Context, _ io.Writer, _ []string, _ string, _ ...string) ([]byte, error) {
-		return []byte("error output"), errors.New("exit 1")
-	})
-	if info := adapter.VersionInfo(context.Background()); info != nil {
-		t.Errorf("VersionInfo = %v, want nil", info)
 	}
 }
 
@@ -341,4 +373,98 @@ func TestExtractMetrics_EmptyMetricsIsNotError(t *testing.T) {
 	if len(sm.Points) != 0 {
 		t.Errorf("points = %v, want none", sm.Points)
 	}
+}
+
+// For a script with extensions, k6 runs a second k6 as its child process and
+// does not send signals on to it. When ctx ends, execRun must stop the child
+// too. Otherwise the child keeps the output pipe open, and execRun waits until
+// the child ends.
+func TestExecRun_CancelStopsChildProcess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	// Like the parent k6, the shell ignores SIGTERM and waits for its child.
+	script := `sleep 30 & trap "" TERM; wait`
+	start := time.Now()
+	_, err := execRun(ctx, io.Discard, nil, "sh", "-c", script)
+	if err == nil {
+		t.Error("execRun returned no error after ctx ended")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("execRun returned after %v, want shortly after ctx ended", elapsed)
+	}
+}
+
+// If a child process does not stop after SIGTERM, execRun kills it after
+// stopWait.
+func TestExecRun_CancelKillsChildAfterStopWait(t *testing.T) {
+	old := stopWait
+	stopWait = 200 * time.Millisecond
+	t.Cleanup(func() { stopWait = old })
+
+	// The timeout only prevents a hang if the shell prints no PID.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// The shell and the child ignore SIGTERM. The shell prints the PID of the
+	// child and waits for it. ctx ends when the PID is in the output, so the
+	// child surely runs when the SIGTERM arrives.
+	script := `trap "" TERM; (exec sleep 30) & echo $!; wait`
+	out, _ := execRun(ctx, &cancelOnNumber{cancel: cancel}, nil, "sh", "-c", script)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse child PID from %q: %v", out, err)
+	}
+	requireStopped(t, pid)
+}
+
+// If k6 exits while its child k6 still runs, for example because something
+// killed the parent k6, execRun must stop the child. Otherwise the child can
+// still run during the next step.
+func TestExecRun_KillsChildAfterParentExits(t *testing.T) {
+	old := stopWait
+	stopWait = 200 * time.Millisecond
+	t.Cleanup(func() { stopWait = old })
+
+	// The shell prints the PID of its child and exits with code 0. The child
+	// keeps the output pipe open, so execRun returns after stopWait.
+	out, err := execRun(context.Background(), io.Discard, nil, "sh", "-c", `(exec sleep 30) & echo $!`)
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Errorf("execRun error = %v, want %v", err, exec.ErrWaitDelay)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse child PID from %q: %v", out, err)
+	}
+	requireStopped(t, pid)
+}
+
+// requireStopped fails the test if the process pid does not stop within 5s.
+// The init process removes a killed child shortly after the kill, so it polls.
+func requireStopped(t *testing.T, pid int) {
+	t.Helper()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("child process %d still runs after execRun returned", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// cancelOnNumber calls cancel when a written line is a number.
+type cancelOnNumber struct {
+	buf    bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnNumber) Write(p []byte) (int, error) {
+	w.buf.Write(p)
+	for _, line := range strings.Split(w.buf.String(), "\n") {
+		if _, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
+			w.cancel()
+		}
+	}
+	return len(p), nil
 }

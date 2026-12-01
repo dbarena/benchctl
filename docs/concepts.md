@@ -137,6 +137,18 @@ A `type: metadata` step records one value under `args.name`. benchctl shows thes
     name: network_rtt
 ```
 
+## k6 adapter
+
+A `type: k6` step runs a k6 script. The `command` field is the script path, relative to the scenario file. benchctl passes the connection values of the target service to the script as `__ENV.host`, `__ENV.port`, `__ENV.user`, `__ENV.password`, `__ENV.db` and `__ENV.sslmode`. See `scenarios/postgres-k6-sql-local.yaml` and `scenarios/k6/sql-smoke.js` for an example that sends raw SQL.
+
+The adapter runs the `k6` from `PATH`, which must be k6 v2. `mise run install-k6` installs the pinned release. The adapter pins k6, the xk6-sql extension and its Postgres driver (`k6/x/sql` and `k6/x/sql/driver/postgres`) in the `pins` list in `internal/adapters/k6/adapter.go`, and passes the pins to k6 in the `K6_DEPENDENCIES_MANIFEST` environment variable. If `K6_DEPENDENCIES_MANIFEST` is already set in the environment, the value of the adapter replaces it. benchctl reports the pins as the labels `k6_version`, `k6_xk6_sql_version` and `k6_xk6_sql_driver_postgres_version`. These labels show the pins, not the versions that ran: every result of a scenario that contains a k6 step has them, also the results of other workloads and of scripts that do not import xk6-sql. The k6 summary does not show the k6 version.
+
+k6 uses automatic extension resolution. k6 gets a complete k6 binary with the pinned versions from Grafana's build service (`ingest.k6.io`) in two cases: the script imports an extension that the k6 in `PATH` does not contain, or the k6 in `PATH` has a different version than the k6 pin. In the second case, every k6 step gets a binary, also a step whose script imports no extension. k6 asks the build service on every such step, also when the binary is in its cache, so the machine that runs the step needs access to the internet and the service must be available. The cache saves only the download of the binary (about 60 MB). The cache is `k6/builds` in the user cache directory (`~/.cache` on Linux, `~/Library/Caches` on macOS). benchctl does not delete old binaries.
+
+A script with a `"use k6 with ..."` directive sets its own version for that dependency. The pin does not apply to that dependency, and its label does not show the version that ran.
+
+To update a pin, change the `pins` list. Keep the k6 version equal to `K6_VERSION` in the `install-k6` task in `mise.toml` and in `deployments/ec2/loaddriver-k6/main.tf`. A test in the k6 package fails if they differ. Grafana's extension catalog for k6 v2 (`https://registry.k6.io/v2/catalog.json`) lists the versions that the build service can build.
+
 ## Collector
 
 Pass `--set collector=victoriametrics` at runtime to push metrics to VictoriaMetrics instead of printing them:

@@ -12,6 +12,10 @@ Install v3.0.0 or later by following the [getting started guide](https://supabas
 
 Authenticate via `supabase login` or set `BENCHCTL_SUPABASE_ACCESS_TOKEN` to a personal access token.
 
+**k6 v2** (required only for the `k6` workload adapter):
+
+Install k6 v2.4.0. In a checkout of this repository, `mise run install-k6` installs it. With a different k6 version, every k6 step gets a k6 binary from Grafana's build service. The adapter pins k6 and its extensions; see [docs/concepts.md](docs/concepts.md#k6-adapter).
+
 ## Install
 
 ### From the dev release
@@ -226,7 +230,7 @@ Install workload tools locally for ad-hoc use:
 
 ```bash
 mise run install-go-tpc   # → $GOPATH/bin/go-tpc
-mise run install-k6       # → $GOPATH/bin/k6
+mise run install-k6       # → $GOPATH/bin/k6 (the pinned release)
 ```
 
 ## Further reading

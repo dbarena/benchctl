@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -14,6 +15,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/dbarena/benchctl/internal/engine"
 	"github.com/dbarena/benchctl/internal/schema"
@@ -23,6 +26,19 @@ import (
 // process gets in addition to the parent's environment; a pair in env takes
 // precedence over an inherited variable of the same name.
 type cmdRunner func(ctx context.Context, out io.Writer, env []string, name string, args ...string) ([]byte, error)
+
+// pins are the versions of k6 and its extensions for every k6 step. k6 v2
+// reads them from K6_DEPENDENCIES_MANIFEST. k6 gets a k6 binary with the pinned
+// versions from Grafana's build service (automatic extension resolution) if the
+// script imports a pinned extension, or if the k6 in PATH has a different
+// version than the k6 pin. Then it runs that binary.
+//
+// label is the name of the info label that shows the pin. Every pin needs one.
+var pins = []struct{ dependency, version, label string }{
+	{"k6", "v2.4.0", "k6_version"},
+	{"k6/x/sql", "v1.2.4", "k6_xk6_sql_version"},
+	{"k6/x/sql/driver/postgres", "v0.3.3", "k6_xk6_sql_driver_postgres_version"},
+}
 
 // Adapter implements engine.WorkloadAdapter for k6.
 type Adapter struct {
@@ -45,7 +61,10 @@ func newWithRunner(r cmdRunner) *Adapter {
 
 // Run executes the k6 benchmark and returns parsed metrics.
 func (a *Adapter) Run(ctx context.Context, outputs engine.Outputs, step schema.SuiteStep) (engine.Metrics, error) {
-	out, err := a.run(ctx, a.out, buildEnv(outputs), "k6", buildCmd(step)...)
+	// The manifest comes last, so that it takes precedence over a target
+	// output of the same name.
+	env := append(buildEnv(outputs), "K6_DEPENDENCIES_MANIFEST="+dependenciesManifest())
+	out, err := a.run(ctx, a.out, env, "k6", buildCmd(step)...)
 	if err != nil {
 		return nil, fmt.Errorf("k6 run: %w\noutput: %s", err, out)
 	}
@@ -61,27 +80,26 @@ func (a *Adapter) Run(ctx context.Context, outputs engine.Outputs, step schema.S
 	return metrics, nil
 }
 
-// VersionInfo runs "k6 version --json" and returns its version field.
-// Best-effort: any failure to run or parse the command logs a warning to
-// a.out and returns nil rather than failing the run.
-func (a *Adapter) VersionInfo(ctx context.Context) map[string]string {
-	out, err := a.run(ctx, io.Discard, nil, "k6", "version", "--json")
-	if err != nil {
-		fmt.Fprintf(a.out, "warning: k6 version: %v\n", err)
-		return nil
+// VersionInfo returns the pinned versions of k6 and its extensions. k6 runs
+// with these versions unless a script sets its own "use k6" directive. The
+// summary.json of k6 does not show the k6 version that ran.
+func (a *Adapter) VersionInfo(context.Context) map[string]string {
+	info := make(map[string]string, len(pins))
+	for _, p := range pins {
+		info[p.label] = p.version
 	}
+	return info
+}
 
-	var v struct {
-		Version string `json:"version"`
+// dependenciesManifest returns the JSON value of K6_DEPENDENCIES_MANIFEST,
+// which pins each dependency to one exact version.
+func dependenciesManifest() string {
+	m := make(map[string]string, len(pins))
+	for _, p := range pins {
+		m[p.dependency] = "=" + strings.TrimPrefix(p.version, "v")
 	}
-	if err := json.Unmarshal(out, &v); err != nil {
-		fmt.Fprintf(a.out, "warning: k6 version: unmarshal: %v\n", err)
-		return nil
-	}
-
-	return map[string]string{
-		"k6_version": v.Version,
-	}
+	b, _ := json.Marshal(m) // a map of strings always marshals
+	return string(b)
 }
 
 // buildCmd constructs the arguments of the k6 invocation.
@@ -388,11 +406,29 @@ func mapK6MetricName(k6Name string) string {
 	return "k6_" + k6Name
 }
 
+// stopWait is how long execRun waits after ctx ends or k6 exits, before it
+// kills all processes in the k6 process group. It is a variable for tests.
+var stopWait = 30 * time.Second
+
 func execRun(ctx context.Context, out io.Writer, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	// exec uses the last value of a duplicate key, so env takes precedence
 	// over an inherited variable of the same name.
 	cmd.Env = append(os.Environ(), env...)
+	// For a script with extensions, k6 starts a second k6 as its child process
+	// and does not send signals on to it. So k6 runs in its own process group,
+	// and when ctx ends, all processes in the group get SIGTERM.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = stopWait
 	var buf bytes.Buffer
 	w := io.Writer(&buf)
 	if out != nil && out != io.Discard {
@@ -402,5 +438,12 @@ func execRun(ctx context.Context, out io.Writer, env []string, name string, args
 	cmd.Stdout = w
 	cmd.Stderr = w
 	err := cmd.Run()
+	if cmd.Process != nil {
+		// os/exec kills only the k6 that it started. A child k6 can still run,
+		// for example if it did not stop after SIGTERM, or if something killed
+		// the parent k6. So kill the group. If no process of the group runs,
+		// the kill does nothing.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	return buf.Bytes(), err
 }

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -89,7 +88,7 @@ func runScenario(_ *cobra.Command, args []string) error {
 	runner.LingerOnFailure = lingerOnFailure
 	runner.RunID = runIDFlag
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), runSignals()...)
 	defer cancel()
 
 	if asyncRun {
