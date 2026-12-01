@@ -79,7 +79,7 @@ k6_sql_req_duration{type="trend",stat="p99",phase="measure",tier="light",op="rea
 ```
 
 - A tag name must be a valid label name (`[a-zA-Z_][a-zA-Z0-9_]*`). The adapter skips a submetric with an invalid tag name and prints a warning.
-- A tag name that the adapter, the engine or a target provider also sets as a label (`type`, `stat`, `step`, `run_id`, `scenario`, `benchmark`, `service`, `iteration`, `project_id`, or a name that starts with `fixture_` or `__`) gets the prefix `tag_`, for example `tag_stat`. A tag overwrites a label from the scenario's `metadata.labels` that has the same name.
+- A tag name that the adapter, the engine or a target provider also sets as a label (`type`, `stat`, `step`, `run_id`, `scenario`, `benchmark`, `service`, `iteration`, `project_id`, or a name that starts with `fixture_` or `__`) gets the prefix `tag_`, for example `tag_stat`. The tags `name` and `value` also get the prefix, because they are fields of each record in `results_*.json`. For example, k6's default HTTP tag `name` becomes the label `tag_name`. A tag overwrites a label from the scenario's `metadata.labels` that has the same name.
 - `http_req_duration` always has the label `expected_response`. Without the tag, its value is `null`.
 
 **Cardinality.** Each submetric gives one series per stat and run. For example, 400 submetrics with 4 stats give 1,600 series per run. Limit the stats with `summary-trend-stats` to the ones that a dashboard uses.

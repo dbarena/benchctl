@@ -157,7 +157,10 @@ func parseMetrics() (engine.Metrics, []string, error) {
 		return nil, nil, fmt.Errorf("unmarshal k6 summary.json: %w", err)
 	}
 
-	structured, warnings := extractMetrics(summary)
+	structured, warnings, err := extractMetrics(summary)
+	if err != nil {
+		return nil, nil, err
+	}
 	m[engine.StructuredKey] = structured
 
 	return m, warnings, nil
@@ -171,13 +174,21 @@ func parseMetrics() (engine.Metrics, []string, error) {
 // tier="light" and op="read".
 //
 // The format has no type field, so metricType infers it from the value keys.
-func extractMetrics(summary map[string]any) (engine.StructuredMetrics, []string) {
+//
+// A summary without the "metrics" object is an error. k6 writes such a
+// summary when --new-machine-readable-summary or
+// K6_NEW_MACHINE_READABLE_SUMMARY=true is set, and the run would otherwise
+// have no metrics.
+func extractMetrics(summary map[string]any) (engine.StructuredMetrics, []string, error) {
 	sm := engine.StructuredMetrics{InfoLabels: map[string]string{}}
 	var warnings []string
 
 	metricsRaw, ok := summary["metrics"].(map[string]any)
 	if !ok {
-		return sm, warnings
+		return sm, nil, fmt.Errorf(`summary.json has no top-level "metrics" object; ` +
+			`k6 probably wrote the new machine-readable summary format ` +
+			`(--new-machine-readable-summary or K6_NEW_MACHINE_READABLE_SUMMARY=true), ` +
+			`which the k6 adapter does not support`)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(metricsRaw)) {
@@ -205,7 +216,7 @@ func extractMetrics(summary map[string]any) (engine.StructuredMetrics, []string)
 		sm.Points = append(sm.Points, points(mapK6MetricName(base), typ, values, labels)...)
 	}
 
-	return sm, warnings
+	return sm, warnings, nil
 }
 
 // tagNamePattern is what Prometheus and VictoriaMetrics accept as a label
@@ -228,6 +239,10 @@ var reservedLabels = map[string]bool{
 	"iteration":  true,
 	"project_id": true,
 	"step":       true, // the engine sets it on every point (labelStepMetrics)
+	// The stdout collector writes each point's labels over its own "name"
+	// and "value" fields. k6 tags HTTP requests with "name" by default.
+	"name":  true,
+	"value": true,
 }
 
 // parseMetricName splits a k6 metric name such as "name{k1:v1,k2:v2}" into the

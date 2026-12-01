@@ -85,7 +85,7 @@ func TestRun_PassesOutputsAsEnv(t *testing.T) {
 	var gotEnv []string
 	adapter := newWithRunner(func(_ context.Context, _ io.Writer, env []string, _ string, _ ...string) ([]byte, error) {
 		gotEnv = env
-		return nil, os.WriteFile("summary.json", []byte(`{"results":{"metrics":[]}}`), 0o644)
+		return nil, os.WriteFile("summary.json", []byte(`{"metrics":{}}`), 0o644)
 	})
 	outputs := engine.Outputs{"host": "db.example.com", "password": "s3cret"}
 	if _, err := adapter.Run(context.Background(), outputs, schema.SuiteStep{Command: "test.js"}); err != nil {
@@ -184,7 +184,10 @@ func TestExtractMetrics_RealSummary(t *testing.T) {
 	if err := json.Unmarshal(data, &summary); err != nil {
 		t.Fatal(err)
 	}
-	sm, warnings := extractMetrics(summary)
+	sm, warnings, err := extractMetrics(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
 	}
@@ -243,7 +246,10 @@ func TestExtractMetrics_Gauge(t *testing.T) {
 	summary := map[string]any{"metrics": map[string]any{
 		"vus": map[string]any{"value": float64(10), "min": float64(1), "max": float64(10)},
 	}}
-	sm, _ := extractMetrics(summary)
+	sm, _, err := extractMetrics(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if p := findPoint(sm.Points, "k6_vus", map[string]string{"type": "gauge"}); p == nil || p.Value != 10 {
 		t.Errorf("vus gauge = %v, want one point with value 10", sm.Points)
 	}
@@ -254,7 +260,10 @@ func TestExtractMetrics_InvalidTagNameSkipsSubmetric(t *testing.T) {
 		"sql_req_duration{bad-name:x}": map[string]any{"med": float64(1)},
 		"sql_req_duration{tier:light}": map[string]any{"med": float64(2)},
 	}}
-	sm, warnings := extractMetrics(summary)
+	sm, warnings, err := extractMetrics(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "bad-name") {
 		t.Errorf("warnings = %v, want one about bad-name", warnings)
 	}
@@ -278,6 +287,7 @@ func TestParseMetricName(t *testing.T) {
 		{"m{group:::setup}", "m", map[string]string{"group": "::setup"}, false},
 		{"m{stat:x,type:y,run_id:z,step:s}", "m", map[string]string{"tag_stat": "x", "tag_type": "y", "tag_run_id": "z", "tag_step": "s"}, false},
 		{"m{fixture_clients:4,__name__:n}", "m", map[string]string{"tag_fixture_clients": "4", "tag___name__": "n"}, false},
+		{"m{name:checkout,value:v}", "m", map[string]string{"tag_name": "checkout", "tag_value": "v"}, false},
 		{`m{op:"read"}`, "m", map[string]string{"op": "read"}, false},
 		{"m{phase:'x', tier: \"light\" }", "m", map[string]string{"phase": "x", "tier": "light"}, false},
 		{`m{op:"read'}`, "m", map[string]string{"op": `"read'`}, false},
@@ -307,9 +317,28 @@ func TestNormalizeStat(t *testing.T) {
 	}
 }
 
-func TestExtractMetrics_MissingMetricsKey(t *testing.T) {
-	sm, _ := extractMetrics(map[string]any{"root_group": map[string]any{}})
+// TestExtractMetrics_NewFormatIsError uses the top-level layout of the k6 new
+// machine-readable summary: metadata, config and results.metrics as an array.
+func TestExtractMetrics_NewFormatIsError(t *testing.T) {
+	summary := map[string]any{
+		"metadata": map[string]any{"k6_version": "v2.4.0"},
+		"config":   map[string]any{"execution": "local"},
+		"results": map[string]any{"metrics": []any{
+			map[string]any{"name": "iterations", "type": "counter", "values": map[string]any{"count": float64(3)}},
+		}},
+	}
+	_, _, err := extractMetrics(summary)
+	if err == nil || !strings.Contains(err.Error(), "new machine-readable summary") {
+		t.Errorf("err = %v, want an error about the new machine-readable summary", err)
+	}
+}
+
+func TestExtractMetrics_EmptyMetricsIsNotError(t *testing.T) {
+	sm, _, err := extractMetrics(map[string]any{"metrics": map[string]any{}})
+	if err != nil {
+		t.Errorf("err = %v, want nil", err)
+	}
 	if len(sm.Points) != 0 {
-		t.Errorf("expected no points for summary without metrics key, got %d", len(sm.Points))
+		t.Errorf("points = %v, want none", sm.Points)
 	}
 }
