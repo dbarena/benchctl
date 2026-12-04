@@ -106,15 +106,15 @@ type httpDoer interface {
 // cmdRunner executes the supabase CLI and returns its captured stdout/stderr;
 // injected so tests can substitute a fake without invoking the real binary,
 // mirroring the cmdRunner pattern in internal/providers/dockercompose.
-type cmdRunner func(ctx context.Context, env []string, out io.Writer, args ...string) (stdout, stderr []byte, err error)
+type cmdRunner func(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error)
 
 // execCLI runs the real `supabase` binary via exec.CommandContext.
-func execCLI(ctx context.Context, env []string, out io.Writer, args ...string) (stdout, stderr []byte, err error) {
+func execCLI(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, "supabase", args...)
 	cmd.Env = env
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = io.MultiWriter(out, &stderrBuf)
+	cmd.Stderr = &stderrBuf
 	runErr := cmd.Run()
 	return stdoutBuf.Bytes(), stderrBuf.Bytes(), runErr
 }
@@ -927,17 +927,21 @@ func usesPooler(mode string) bool {
 }
 
 // runCapture runs the supabase CLI and returns captured stdout.
-// stderr is forwarded to p.out for user-visible progress messages, and also
-// captured (via runCaptureErr) for callers that need to inspect it.
+// stderr is not printed; a failed call carries it in the returned error (see
+// runCaptureErr).
 func (p *Provider) runCapture(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	stdout, _, err := p.runCaptureErr(ctx, env, args...)
 	return stdout, err
 }
 
-// runCaptureErr behaves like runCapture but also returns the command's stderr,
-// still forwarded live to p.out (via io.MultiWriter) so progress output is
-// unaffected. Callers need stderr to tell apart error conditions that
-// cmd.Run()'s error hides; an ExitError carries no message text of its own.
+// runCaptureErr behaves like runCapture but also returns the command's stderr.
+// Callers need stderr to tell apart error conditions that cmd.Run()'s error
+// hides; an ExitError carries no message text of its own.
+//
+// The CLI prints notices to stderr on every call, such as the update notice
+// and "Confirmed by --yes", which flood the output of a run with hundreds of
+// projects. So stderr is not printed. A failed call returns it in the error,
+// unless stdout holds the CLI's JSON error (see withStderr).
 //
 // A call the Management API rate limits is retried (see rateLimitRetries),
 // since the CLI itself only retries 5xx responses. The limiter rejects a
@@ -945,18 +949,34 @@ func (p *Provider) runCapture(ctx context.Context, env []string, args ...string)
 func (p *Provider) runCaptureErr(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error) {
 	for attempt := 0; ; attempt++ {
 		fmt.Fprintf(p.out, "$ supabase %s\n", redactArgs(args))
-		stdout, stderr, err = p.cliRunner()(ctx, env, p.out, args...)
+		stdout, stderr, err = p.cliRunner()(ctx, env, args...)
 		if err == nil || !rateLimited(stdout, stderr) || attempt == rateLimitRetries {
-			return stdout, stderr, err
+			return stdout, stderr, withStderr(err, stdout, stderr)
 		}
 		wait := p.rateLimitBackoffOrDefault()
 		consolelog.Println(p.out, fmt.Sprintf("supabase: rate limited by the Management API, retrying in %s", wait))
 		select {
 		case <-ctx.Done():
-			return stdout, stderr, err
+			return stdout, stderr, withStderr(err, stdout, stderr)
 		case <-time.After(wait):
 		}
 	}
+}
+
+// withStderr adds the CLI's stderr to a failed call's error, so the user sees
+// why the call failed. It returns a nil err and an err without stderr as is.
+//
+// If stdout holds the CLI's JSON error, it also returns err as is: callers add
+// that error with CLIErrorDetail. Then stderr holds only notices, such as
+// "Target: project <ref>", or for an invalid flag value the full help as JSON.
+// The help mentions "access token", which would make authHint add a wrong
+// login tip.
+func withStderr(err error, stdout, stderr []byte) error {
+	msg := strings.TrimSpace(string(stderr))
+	if err == nil || msg == "" || CLIErrorDetail(stdout) != "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, msg)
 }
 
 // rateLimited reports whether a failed CLI call was rejected with 429. The
@@ -990,13 +1010,22 @@ func workDirForRun(runID string) string {
 	return filepath.Join(home, ".benchctl", "supabase-state", runID)
 }
 
-// buildEnv returns the process environment with SUPABASE_ACCESS_TOKEN injected
-// for the child `supabase` CLI process, when the configured Supabase access
-// token is set.
+// buildEnv returns the environment for the child `supabase` CLI process (see
+// CLIEnv).
 func (p *Provider) buildEnv() []string {
-	env := os.Environ()
-	if tok := p.cfg.Supabase.AccessToken; tok != "" {
-		env = append(env, "SUPABASE_ACCESS_TOKEN="+tok)
+	return CLIEnv(p.cfg.Supabase.AccessToken)
+}
+
+// CLIEnv returns the process environment for a child `supabase` CLI process.
+// It sets SUPABASE_NO_UPDATE_NOTIFIER=1, which stops the CLI from checking for
+// and printing its update notice on every call. The value comes before the
+// process environment, so a value that the user sets wins: for a duplicate
+// key, exec.Cmd uses the last value. It also sets SUPABASE_ACCESS_TOKEN when
+// token is not empty.
+func CLIEnv(token string) []string {
+	env := append([]string{"SUPABASE_NO_UPDATE_NOTIFIER=1"}, os.Environ()...)
+	if token != "" {
+		env = append(env, "SUPABASE_ACCESS_TOKEN="+token)
 	}
 	return env
 }
@@ -1042,8 +1071,8 @@ func authHint(msg string) string {
 
 // CLIErrorDetail extracts a human-readable detail string from JSON-formatted
 // CLI stdout. With --output-format json, the CLI writes its error object to
-// stdout on failure, not stderr, so it never appears via the live stderr
-// forwarding in runCaptureErr; callers that discard stdout on error get a bare
+// stdout on failure, not stderr, and withStderr in runCaptureErr then leaves
+// stderr out of the error; callers that discard stdout on error get a bare
 // "exit status 1" with no indication of what actually went wrong. Returns ""
 // if stdout isn't the CLI's JSON error shape (e.g. it's from --output-format
 // text, or empty).
