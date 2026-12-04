@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -433,7 +434,7 @@ type fakeCmdRunner struct {
 	calls     [][]string
 }
 
-func (f *fakeCmdRunner) run(_ context.Context, _ []string, _ io.Writer, args ...string) ([]byte, []byte, error) {
+func (f *fakeCmdRunner) run(_ context.Context, _ []string, args ...string) ([]byte, []byte, error) {
 	idx := len(f.calls)
 	f.calls = append(f.calls, append([]string(nil), args...))
 	if idx >= len(f.responses) {
@@ -820,7 +821,7 @@ type fakeCLI struct {
 	respond func(args []string) fakeCmdResponse
 }
 
-func (f *fakeCLI) run(_ context.Context, _ []string, _ io.Writer, args ...string) ([]byte, []byte, error) {
+func (f *fakeCLI) run(_ context.Context, _ []string, args ...string) ([]byte, []byte, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, slices.Clone(args))
 	f.mu.Unlock()
@@ -1033,6 +1034,98 @@ func TestRunCaptureErr_RetriesRateLimitedCalls(t *testing.T) {
 		}
 		if len(fake.calls) != 1 {
 			t.Errorf("made %d calls, want 1", len(fake.calls))
+		}
+	})
+}
+
+func TestRunCaptureErr_StderrOnlyInFailedCalls(t *testing.T) {
+	const notice = "Confirmed by --yes: Delete project a"
+
+	t.Run("successful call prints nothing", func(t *testing.T) {
+		fake := &fakeCmdRunner{responses: []fakeCmdResponse{{stderr: notice}}}
+		var out strings.Builder
+		p := &Provider{out: &out, run: fake.run}
+		_, stderr, err := p.runCaptureErr(context.Background(), nil, "projects", "delete", "--yes", "a")
+		if err != nil {
+			t.Fatalf("runCaptureErr() error = %v", err)
+		}
+		if string(stderr) != notice {
+			t.Errorf("stderr = %q, want it still returned to the caller", stderr)
+		}
+		if strings.Contains(out.String(), notice) {
+			t.Errorf("output %q contains the CLI's stderr", out.String())
+		}
+	})
+
+	t.Run("failed call returns stderr in the error", func(t *testing.T) {
+		fake := &fakeCmdRunner{responses: []fakeCmdResponse{{stderr: notice + "\nFailed: boom\n", err: fmt.Errorf("exit status 1")}}}
+		p := &Provider{out: io.Discard, run: fake.run}
+		_, _, err := p.runCaptureErr(context.Background(), nil, "projects", "delete", "--yes", "a")
+		if err == nil || !strings.Contains(err.Error(), "exit status 1") || !strings.Contains(err.Error(), "Failed: boom") {
+			t.Errorf("runCaptureErr() error = %v, want exit status and stderr", err)
+		}
+	})
+
+	t.Run("failed call without stderr keeps the bare error", func(t *testing.T) {
+		fake := &fakeCmdRunner{responses: []fakeCmdResponse{{err: fmt.Errorf("exit status 1")}}}
+		p := &Provider{out: io.Discard, run: fake.run}
+		_, _, err := p.runCaptureErr(context.Background(), nil, "projects", "list")
+		if err == nil || err.Error() != "exit status 1" {
+			t.Errorf("runCaptureErr() error = %v, want exit status 1", err)
+		}
+	})
+
+	// Shapes from the CLI against staging: an invalid flag value puts the JSON
+	// error on stdout and the full help, which mentions "Scoped access token",
+	// on stderr.
+	t.Run("failed call with a JSON error on stdout leaves stderr out", func(t *testing.T) {
+		stdout := `{"_tag":"Error","error":{"code":"InvalidValue","message":"Invalid value for flag --region: \"xx-nowhere-1\""}}`
+		help := `{"_tag":"Help","doc":{"permissions":{"schemes":[{"title":"Scoped access token"}]}}}`
+		fake := &fakeCmdRunner{responses: []fakeCmdResponse{{stdout: stdout, stderr: help, err: fmt.Errorf("exit status 1")}}}
+		p := &Provider{out: io.Discard, run: fake.run}
+		out, stderr, err := p.runCaptureErr(context.Background(), nil, "projects", "create", "--region", "xx-nowhere-1")
+		if err == nil || err.Error() != "exit status 1" {
+			t.Errorf("runCaptureErr() error = %v, want exit status 1", err)
+		}
+		if string(stderr) != help {
+			t.Errorf("stderr = %q, want it still returned to the caller", stderr)
+		}
+		if hint := authHint(err.Error() + CLIErrorDetail(out)); hint != "" {
+			t.Errorf("authHint() = %q, want no login tip for an invalid flag value", hint)
+		}
+	})
+}
+
+func TestCLIEnv_NoUpdateNotifier(t *testing.T) {
+	// last returns the value that exec.Cmd uses for key: the last one.
+	last := func(env []string, key string) string {
+		var v string
+		for _, kv := range env {
+			if after, ok := strings.CutPrefix(kv, key+"="); ok {
+				v = after
+			}
+		}
+		return v
+	}
+
+	t.Run("set by default", func(t *testing.T) {
+		t.Setenv("SUPABASE_NO_UPDATE_NOTIFIER", "") // registers the restore of the original value
+		os.Unsetenv("SUPABASE_NO_UPDATE_NOTIFIER")
+		if got := last(CLIEnv(""), "SUPABASE_NO_UPDATE_NOTIFIER"); got != "1" {
+			t.Errorf("SUPABASE_NO_UPDATE_NOTIFIER = %q, want 1", got)
+		}
+	})
+
+	t.Run("user value wins", func(t *testing.T) {
+		t.Setenv("SUPABASE_NO_UPDATE_NOTIFIER", "0")
+		if got := last(CLIEnv(""), "SUPABASE_NO_UPDATE_NOTIFIER"); got != "0" {
+			t.Errorf("SUPABASE_NO_UPDATE_NOTIFIER = %q, want the user's 0", got)
+		}
+	})
+
+	t.Run("token", func(t *testing.T) {
+		if got := last(CLIEnv("sbp_x"), "SUPABASE_ACCESS_TOKEN"); got != "sbp_x" {
+			t.Errorf("SUPABASE_ACCESS_TOKEN = %q, want sbp_x", got)
 		}
 	})
 }
