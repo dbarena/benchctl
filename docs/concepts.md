@@ -23,6 +23,8 @@ provision → driver.setup → workload.execute → driver.collect → teardown
 
 Teardown always runs in reverse order, driver first and then target, even when an earlier phase fails.
 
+Before it provisions anything, `benchctl run` can run a command from the scenario on the operator machine. See [Before-provision command](#before-provision-command).
+
 ## Domain model
 
 ![Domain model](benchmark_framework_domain_model.svg)
@@ -89,6 +91,26 @@ driver:
 collector:
   provider: "{{ inputs.collector }}"
 ```
+
+## Before-provision command
+
+A scenario can declare `before-provision`, a shell command that `benchctl run` runs on your machine before it provisions anything. Use it to generate input files that the run needs, for example a list of user IDs whose length depends on an input.
+
+```yaml
+before-provision: >-
+  mkdir -p data &&
+  seq 1 {{ inputs.users }} > data/user-ids.txt
+```
+
+- The value is a shell script and can have more than one line. benchctl runs it with `sh -e -c`, so a command that fails stops the script. Some commands are exceptions, for example a command in a pipeline that is not the last command, or a command in an `&&` or `||` list that is not the last item.
+- The value can contain `{{ inputs.<name> }}` expressions. Other expressions, such as `{{ target.outputs.<key> }}`, are an error, because no target exists yet. benchctl reads every `{{ … }}` in the script as a template, so the script cannot contain other `{{ … }}` text, such as `docker inspect -f '{{.Id}}'`.
+- benchctl inserts input values as they are, without quotes. Quote an expression if its value can contain spaces or shell characters, for example `touch "{{ inputs.name }}"`.
+- The command runs in the directory of the scenario file and gets the environment of benchctl.
+- benchctl prints the resolved command and shows stdout and stderr of the command while it runs. If the command redirects stdout to a file, for example with `> file`, only stderr shows on screen.
+- If the command exits with a non-zero status, the run fails before benchctl provisions anything. The error contains the exit status, and the run record shows the error.
+- The command runs before benchctl uploads the files next to the scenario to a remote driver (`--async` runs on `ec2` or `gce`). A file that the command writes in a subdirectory of the scenario directory therefore reaches the driver. A file in the scenario directory itself does not, because benchctl uploads only the scenario file and the subdirectories of its directory.
+- `benchctl validate`, `benchctl info`, `benchctl resume` and `benchctl teardown` do not run the command. `benchctl resume` runs on the driver after the handoff, and the files in subdirectories are already there.
+- The command runs every time you start a run. Make it idempotent.
 
 ## Template variables
 
