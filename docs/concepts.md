@@ -104,7 +104,7 @@ before-provision: >-
 
 - The value is a shell script and can have more than one line. benchctl runs it with `sh -e -c`, so a command that fails stops the script. Some commands are exceptions, for example a command in a pipeline that is not the last command, or a command in an `&&` or `||` list that is not the last item.
 - The value can contain `{{ inputs.<name> }}` expressions. Other expressions, such as `{{ target.outputs.<key> }}`, are an error, because no target exists yet. benchctl reads every `{{ … }}` in the script as a template, so the script cannot contain other `{{ … }}` text, such as `docker inspect -f '{{.Id}}'`.
-- benchctl inserts input values as they are, without quotes. Quote an expression if its value can contain spaces or shell characters, for example `touch "{{ inputs.name }}"`.
+- benchctl inserts input values into the script as text before the shell reads it. Double quotes, as in `touch "{{ inputs.name }}"`, keep a value with spaces as one word. They do not stop shell syntax in the value: `$(...)` still runs, and a `"` ends the quotes. Use only input values that you trust.
 - The command runs in the directory of the scenario file and gets the environment of benchctl.
 - benchctl prints the resolved command and shows stdout and stderr of the command while it runs. If the command redirects stdout to a file, for example with `> file`, only stderr shows on screen.
 - If the command exits with a non-zero status, the run fails before benchctl provisions anything. The error contains the exit status, and the run record shows the error.
