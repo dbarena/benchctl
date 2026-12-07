@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -111,12 +110,9 @@ func csvFilesUnder(dir string) ([]string, error) {
 	return out, nil
 }
 
-// env passes the access token to the CLI the same way the Supabase provider
-// does, rather than relying on a `supabase login` having happened.
+// env builds the CLI environment the same way the Supabase provider does: it
+// passes the access token rather than relying on a `supabase login` having
+// happened, and turns off the update notice.
 func (c *Collector) env() []string {
-	env := os.Environ()
-	if c.token != "" {
-		env = append(env, "SUPABASE_ACCESS_TOKEN="+c.token)
-	}
-	return env
+	return supabaseprovider.CLIEnv(c.token)
 }
