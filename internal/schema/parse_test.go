@@ -1,6 +1,8 @@
 package schema_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -559,5 +561,36 @@ func TestValidateMetadata_UnknownCommand(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "traceroute") {
 		t.Errorf("error %q should name the bad command", err)
+	}
+}
+
+func TestLoadBeforeProvision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "scenario.yaml")
+	yaml := `apiVersion: bench/v1
+kind: Scenario
+metadata:
+  name: test
+before-provision: go run ./gen --n {{ inputs.n }}
+target:
+  provider: docker-compose
+suite:
+  benchmarks:
+    - name: b
+      steps:
+        - { name: run, type: go-tpc, command: run }
+driver:
+  provider: local
+collector:
+  provider: stdout
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := schema.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := "go run ./gen --n {{ inputs.n }}"; s.BeforeProvision != want {
+		t.Errorf("BeforeProvision = %q, want %q", s.BeforeProvision, want)
 	}
 }

@@ -236,6 +236,10 @@ func (r *Runner) Run(ctx context.Context, s *schema.Scenario, inputs schema.Reso
 		}
 	}
 
+	if err := r.runBeforeProvision(ctx, s, tc); err != nil {
+		return err
+	}
+
 	// --- provision ---
 	r.setState(runID, func(st *runstate.State) {
 		st.Phases[runstate.PhaseProvision] = runstate.StatusRunning
@@ -573,6 +577,10 @@ func (r *Runner) RunAsync(ctx context.Context, s *schema.Scenario, inputs schema
 
 	tc := &TemplateContext{Inputs: inputs}
 	r.writeInitialMetadata(runID, s, tc)
+
+	if err := r.runBeforeProvision(ctx, s, tc); err != nil {
+		return runID, err
+	}
 
 	// --- provision target ---
 	r.setState(runID, func(st *runstate.State) {
@@ -1208,6 +1216,32 @@ func (r *Runner) runBetweenBenchmarksSteps(ctx context.Context, steps []schema.B
 		if err != nil {
 			return fmt.Errorf("step %q: %w", step.Name, err)
 		}
+	}
+	return nil
+}
+
+// runBeforeProvision executes the scenario's before-provision command, if it has one, on
+// the local machine. Run and RunAsync call it before they provision anything,
+// so a failure leaves nothing to tear down, and (for an async run) before the
+// driver provider uploads the subdirectories of the scenario directory, so
+// files the command writes there reach the driver. The command runs through "sh -e -c" in the
+// directory of the scenario file and streams its output to r.Out. Only
+// {{ inputs.X }} templates are available: no target or driver exists yet.
+func (r *Runner) runBeforeProvision(ctx context.Context, s *schema.Scenario, tc *TemplateContext) error {
+	if strings.TrimSpace(s.BeforeProvision) == "" {
+		return nil
+	}
+	command, err := Resolve(s.BeforeProvision, tc)
+	if err != nil {
+		return fmt.Errorf("resolve before-provision command: %w", err)
+	}
+	r.logf("Running before-provision command: %s", command)
+	c := exec.CommandContext(ctx, "sh", "-e", "-c", command)
+	c.Dir = filepath.Dir(r.ScenarioPath)
+	c.Stdout = r.Out
+	c.Stderr = r.Out
+	if err := c.Run(); err != nil {
+		return fmt.Errorf("before-provision command failed: %w", err)
 	}
 	return nil
 }

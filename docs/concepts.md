@@ -23,6 +23,8 @@ provision → driver.setup → workload.execute → driver.collect → teardown
 
 Teardown always runs in reverse order, driver first and then target, even when an earlier phase fails.
 
+Before it provisions anything, `benchctl run` can run a command from the scenario on the operator machine. See [Before-provision command](#before-provision-command).
+
 ## Domain model
 
 ![Domain model](benchmark_framework_domain_model.svg)
@@ -89,6 +91,27 @@ driver:
 collector:
   provider: "{{ inputs.collector }}"
 ```
+
+## Before-provision command
+
+A scenario can declare `before-provision`, a shell command that `benchctl run` runs on your machine before it provisions anything. Use it to generate input files that the run needs, for example a list of user IDs whose length depends on an input.
+
+```yaml
+before-provision: >-
+  mkdir -p data &&
+  seq 1 {{ inputs.users }} > data/user-ids.txt
+```
+
+- The value is a shell script and can have more than one line. benchctl runs it with `sh -e -c`, so a command that fails stops the script. Some commands are exceptions, for example a command in a pipeline that is not the last command, or a command in an `&&` or `||` list that is not the last item.
+- The value can contain `{{ inputs.<name> }}` expressions. Other expressions, such as `{{ target.outputs.<key> }}`, are an error, because no target exists yet. benchctl reads every `{{ … }}` in the script as a template, so the script cannot contain other `{{ … }}` text, such as `docker inspect -f '{{.Id}}'`.
+- benchctl inserts input values into the script as text before the shell reads it. Double quotes, as in `touch "{{ inputs.name }}"`, keep a value with spaces as one word. They do not stop shell syntax in the value: `$(...)` still runs, and a `"` ends the quotes. Use only input values that you trust.
+- The command runs in the directory of the scenario file and gets the environment of benchctl.
+- Shell steps do not run in the scenario directory. They run in the directory where benchctl started, and on a remote driver in the home directory of the driver. A relative path in a shell step can therefore point to a different file than the same path in the command.
+- benchctl prints the resolved command and shows stdout and stderr of the command while it runs. If the command redirects stdout to a file, for example with `> file`, only stderr shows on screen.
+- If the command exits with a non-zero status, the run fails before benchctl provisions anything. The error contains the exit status, and the run record shows the error.
+- The command runs before benchctl uploads the subdirectories of the scenario directory to a remote driver (`--async` runs on `ec2` or `gce`). A file that the command writes in such a subdirectory therefore reaches the driver. A file in the scenario directory itself does not, because benchctl uploads only the scenario file and the subdirectories of its directory.
+- `benchctl validate`, `benchctl info`, `benchctl resume` and `benchctl teardown` do not run the command. `benchctl resume` runs on the driver after the handoff, and the files in subdirectories are already there.
+- The command runs every time you start a run. Make it idempotent.
 
 ## Template variables
 

@@ -20,11 +20,16 @@ type Scenario struct {
 	// in the scenario file; Inputs is a map and Go map iteration order is
 	// random. Populated by Load; empty for a Scenario built by hand (e.g. in
 	// tests) rather than loaded from YAML.
-	InputOrder []string  `yaml:"-"`
-	Target     Target    `yaml:"target"`
-	Suite      Suite     `yaml:"suite"`
-	Driver     Driver    `yaml:"driver"`
-	Collector  Collector `yaml:"collector"`
+	InputOrder []string `yaml:"-"`
+	// BeforeProvision is a shell command that benchctl run executes on the
+	// operator's machine, in the scenario file's directory, before it
+	// provisions anything. It may contain "{{ inputs.X }}" template
+	// expressions. Empty means no command.
+	BeforeProvision string    `yaml:"before-provision"`
+	Target          Target    `yaml:"target"`
+	Suite           Suite     `yaml:"suite"`
+	Driver          Driver    `yaml:"driver"`
+	Collector       Collector `yaml:"collector"`
 }
 
 // Metadata holds scenario identity and labels.
