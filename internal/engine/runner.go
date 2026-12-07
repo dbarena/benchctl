@@ -1223,8 +1223,8 @@ func (r *Runner) runBetweenBenchmarksSteps(ctx context.Context, steps []schema.B
 // runBeforeProvision executes the scenario's before-provision command, if it has one, on
 // the local machine. Run and RunAsync call it before they provision anything,
 // so a failure leaves nothing to tear down, and (for an async run) before the
-// driver provider uploads the files next to the scenario, so files the command
-// writes there reach the driver. The command runs through "sh -e -c" in the
+// driver provider uploads the subdirectories of the scenario directory, so
+// files the command writes there reach the driver. The command runs through "sh -e -c" in the
 // directory of the scenario file and streams its output to r.Out. Only
 // {{ inputs.X }} templates are available: no target or driver exists yet.
 func (r *Runner) runBeforeProvision(ctx context.Context, s *schema.Scenario, tc *TemplateContext) error {
