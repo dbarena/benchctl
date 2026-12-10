@@ -2,6 +2,14 @@
 
 Each module provisions one EC2 instance via OpenTofu. Every module runs the same `user_data` hardening step, which disables the systemd services and timers in the Ubuntu 24.04 base image that cause benchmark variability.
 
+## Load driver modules
+
+| Module | Installed tool | Use with |
+|--------|----------------|----------|
+| `loaddriver` | None | `type: shell` steps. The scenario brings its own binary or script in a subdirectory next to the scenario file. |
+| `loaddriver_gotpc` | go-tpc | `type: go-tpc` steps |
+| `loaddriver-k6` | k6 | `type: k6` steps |
+
 ## Disabled services and timers
 
 ### `unattended-upgrades.service`

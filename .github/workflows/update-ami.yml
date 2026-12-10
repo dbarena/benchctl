@@ -164,6 +164,7 @@ jobs:
 
             for f in \
               deployments/ec2/postgres/variables.tf \
+              deployments/ec2/loaddriver/variables.tf \
               deployments/ec2/loaddriver-k6/variables.tf \
               deployments/ec2/loaddriver_gotpc/variables.tf; do
               sed -i "s/\"$REGION\"[[:space:]]*=[[:space:]]*\"ami-[^\"]*\"/\"$REGION\" = \"$NEW_ID\"/" "$f"
@@ -204,6 +205,7 @@ jobs:
 
           Modules updated:
           - `deployments/ec2/postgres`
+          - `deployments/ec2/loaddriver`
           - `deployments/ec2/loaddriver-k6`
           - `deployments/ec2/loaddriver_gotpc`
 
