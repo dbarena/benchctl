@@ -1,9 +1,8 @@
 name: Update pinned AMI
 on:
   schedule:
-    # TODO: Disabled until the ARN targets this repo + GH_APP_PUSH_CLIENT_ID / GH_APP_PUSH_PRIVATE_KEY are resolved.
     # Every Monday at 08:00 UTC — same cadence as Dependabot.
-    #- cron: "0 8 * * 1"
+    - cron: "0 8 * * 1"
   workflow_dispatch:
 permissions:
   contents: write
