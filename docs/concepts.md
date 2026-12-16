@@ -158,6 +158,36 @@ An `env.` argument, such as `env.profile`, becomes an environment variable of th
 
 Like the target outputs, the values of `env.` arguments do not appear on the k6 command line. An `env.` argument takes precedence over a target output of the same name. Do not give an `env.` argument a name that k6 or its child processes read, such as `K6_*`, `PATH` or `HTTP_PROXY`. The adapter always sets `K6_DEPENDENCIES_MANIFEST`, so an `env.` argument cannot change it. Scenario validation rejects an `env.` argument with an empty name or a name that contains `=`.
 
+## Shell steps
+
+A `type: shell` step runs `args.command` with `sh -c` on the machine that runs the suite: your machine, or the driver for an `--async` run. The command gets the environment of benchctl. Its stdout and stderr go to the run output, and a non-zero exit status fails the step.
+
+benchctl also passes the target outputs to the command as environment variables. The name of each variable is `TARGET_OUTPUT_` followed by the output name. Each character of the output name that a shell does not accept in a variable name is replaced with `_`. For example, the output `host` is `$TARGET_OUTPUT_host`, and `service.db.host` is `$TARGET_OUTPUT_service_db_host`.
+
+Use the variables for outputs whose name contains a value that is only known at run time. A `{{ target.outputs.<key> }}` template cannot name such an output. For example, the `supabase` provider gives `project_refs`, a comma-separated list, and one `api_url_<ref>` for each project:
+
+```yaml
+- name: load-all-projects
+  type: shell
+  args:
+    command: |
+      for ref in $(echo "$TARGET_OUTPUT_project_refs" | tr , ' '); do
+        eval "url=\$TARGET_OUTPUT_api_url_$ref"
+        echo "project $ref: $url"
+      done
+```
+
+Given `eval` runs the given text as code, make sure you only use it with values that you trust.
+
+- If the benchmark has `using: <service>`, every shell step of that benchmark gets only the outputs of that service, and the `service.<service>.` prefix is removed from their names. For example, with `using: db` the output `service.db.host` is `$TARGET_OUTPUT_host`.
+- Variables are safer than templates for secrets, as templated values are put into the command line text.
+- Empty or duplicate variable names will fail the step.
+- An output takes precedence over a variable with the same name in the environment of the benchctl process.
+
+### Result files
+
+On a remote driver, `benchctl fetch` copies the files that match `results_*.json` from the home directory of the driver. Either the shell command itself or the tool that it calls can make sure the results are collected by writing files with names that match this pattern.
+
 ## Run metadata
 
 A `type: metadata` step records one value under `args.name`. benchctl shows these values under `Metadata` in `benchctl status <run-id>` and pushes them to the state store after `driver.collect` completes. The step's `command` selects what to record:
