@@ -402,14 +402,16 @@ func TestRunMetadata(t *testing.T) {
 		want    string
 	}{
 		{engine.Outputs{outputKeyProjectRef: "abcxyz"}, "abcxyz"},
-		{engine.Outputs{outputKeyProjectRefs: "aaa,bbb"}, "aaa,bbb"},
+		{engine.Outputs{outputKeyProjectRefs: "abcxyz"}, "abcxyz"},
 	} {
 		if got := p.RunMetadata(tc.outputs); got["project_id"] != tc.want {
 			t.Errorf("RunMetadata(%v)[project_id] = %v, want %s", tc.outputs, got["project_id"], tc.want)
 		}
 	}
-	if got := p.RunMetadata(engine.Outputs{}); got != nil {
-		t.Errorf("RunMetadata() = %v, want nil without a project ref", got)
+	for _, outputs := range []engine.Outputs{{}, {outputKeyProjectRefs: "aaa,bbb"}} {
+		if got := p.RunMetadata(outputs); got != nil {
+			t.Errorf("RunMetadata(%v) = %v, want nil without exactly one project ref", outputs, got)
+		}
 	}
 }
 

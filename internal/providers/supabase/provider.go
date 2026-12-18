@@ -860,11 +860,15 @@ func (p *Provider) removeWorkDir(dir string) {
 }
 
 // RunMetadata implements engine.TargetMetadata, surfacing the project id as
-// collector metadata under the label key "project_id". A run with several
-// projects gets their refs comma-separated, in creation order.
+// collector metadata under the label key "project_id". The engine puts this
+// label on every metric of the run, so only a run with one project gets it.
+// When several projects are availabile, the label is skipped as a joined ref
+// is not useful. Furthermore, with hundreds of projects the value is longer
+// than VictoriaMetrics accepts, which then drops every series of the run.
+// Workloads that need the project of a metric can tag the metric explicitly.
 func (p *Provider) RunMetadata(outputs engine.Outputs) map[string]string {
-	if refs := projectRefs(outputs); len(refs) > 0 {
-		return map[string]string{"project_id": strings.Join(refs, ",")}
+	if refs := projectRefs(outputs); len(refs) == 1 {
+		return map[string]string{"project_id": refs[0]}
 	}
 	return nil
 }
