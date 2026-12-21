@@ -68,8 +68,8 @@ variable "region" {
 
 variable "ami" {
   # Pinned per region to Ubuntu 24.04 LTS arm64 hvm:ebs-gp3.
-  # eu-central-1, build 20261205
-  # us-east-1, build 20261205
+  # eu-central-1, build 20261218
+  # us-east-1, build 20261218
   # Update via the update-ami workflow or query manually:
   #   aws ec2 describe-images --region <region> --owners 099720109477 \
   #     --filters "Name=name,Values=ubuntu/images/hvm-ssd*/ubuntu-noble-24.04-arm64-server-*" \
@@ -78,8 +78,8 @@ variable "ami" {
   description = "AMI ID per region. Pinned to a specific Ubuntu 24.04 LTS ARM64 build; update via the update-ami workflow."
   type        = map(string)
   default = {
-    "eu-central-1" = "ami-0dccbb0cffb0012ff"
-    "us-east-1" = "ami-087d726767415c3e3"
+    "eu-central-1" = "ami-08d46512256604e03"
+    "us-east-1" = "ami-050145456d4dd0a15"
   }
 }
 
